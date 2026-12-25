@@ -197,7 +197,10 @@ plain_output() {
 }
 
 run_widget() {
-  HEALTH_SCENARIO=$1 PATH="$mock_bin:$PATH" "$widget" "${@:2}" | plain_output
+  # Default to fixture memory so the host's own memory or swap pressure cannot
+  # change a verdict; a scenario's own --meminfo comes later and wins.
+  HEALTH_SCENARIO=$1 PATH="$mock_bin:$PATH" "$widget" \
+    --meminfo "$meminfo_normal" "${@:2}" | plain_output
 }
 
 assert_contains() {
