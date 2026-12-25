@@ -110,6 +110,11 @@ pub struct ClockWidgetConfig {
     pub command: Vec<String>,
     #[serde(default)]
     pub popup_actions: Vec<ClockWidgetPopupActionConfig>,
+    /// Optional key that toggles this widget between its place in the layout
+    /// and the whole terminal. Active only while the widget is visible, and
+    /// tried before popup actions and built-in keys.
+    #[serde(default)]
+    pub fullscreen_key: Option<char>,
     #[serde(default = "default_widget_refresh_secs")]
     pub refresh_secs: u64,
     #[serde(default = "default_widget_timeout_secs")]
@@ -329,6 +334,7 @@ mod tests {
         assert_eq!(widget.title.as_deref(), Some("Pending"));
         assert_eq!(widget.command, vec!["ghpending"]);
         assert!(widget.popup_actions.is_empty());
+        assert_eq!(widget.fullscreen_key, None);
         assert_eq!(widget.refresh_secs, 15 * 60);
         assert_eq!(widget.timeout_secs, 30);
         assert_eq!(widget.position, WidgetPosition::Auto);
@@ -377,6 +383,8 @@ mod tests {
             refresh_secs = 5
             timeout_secs = 2
 
+            fullscreen_key = "g"
+
             [[clock.widgets.popup_actions]]
             key = "d"
             label = "details"
@@ -390,6 +398,7 @@ mod tests {
         assert_eq!(widget.command, vec!["sh", "-c", "printf ok"]);
         assert_eq!(widget.refresh_secs, 5);
         assert_eq!(widget.timeout_secs, 2);
+        assert_eq!(widget.fullscreen_key, Some('g'));
         assert_eq!(widget.popup_actions.len(), 1);
         let action = &widget.popup_actions[0];
         assert_eq!(action.key, 'd');

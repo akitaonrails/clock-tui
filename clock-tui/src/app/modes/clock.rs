@@ -89,6 +89,14 @@ impl Clock {
         }
     }
 
+    pub(crate) fn toggle_widget_fullscreen(&mut self, key: char) -> bool {
+        self.widgets.toggle_fullscreen(key)
+    }
+
+    pub(crate) fn exit_widget_fullscreen(&mut self) {
+        self.widgets.exit_fullscreen();
+    }
+
     pub(crate) fn open_widget_popup_action(&mut self, key: char) -> bool {
         self.widgets.open_popup_action(key)
     }
@@ -141,6 +149,10 @@ impl Clock {
 
         if self.widgets.is_empty() || !self.widgets_visible {
             self.render_clock(area, buf, time_str, header, self.size);
+        } else if self.widgets.is_fullscreen() {
+            let theme = self.current_theme();
+            self.widgets.render(area, area, buf, theme);
+            self.widgets.render_popup(area, buf, theme);
         } else {
             let layout = clock_widgets_layout(area, time_str.chars().count(), header.is_some());
 

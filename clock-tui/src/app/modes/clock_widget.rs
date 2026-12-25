@@ -63,6 +63,7 @@ pub(crate) struct ClockWidgets {
     cancel: Arc<AtomicBool>,
     viewports: Vec<Rect>,
     active_widget: Option<usize>,
+    fullscreen_widget: Option<usize>,
     themes: Vec<String>,
     theme_index: usize,
     groups: Vec<String>,
@@ -154,6 +155,7 @@ struct ClockWidget {
     title: Option<String>,
     command: Vec<String>,
     popup_actions: Vec<WidgetPopupAction>,
+    fullscreen_key: Option<char>,
     refresh: Duration,
     timeout: Duration,
     position: WidgetPosition,
@@ -216,6 +218,7 @@ impl ClockWidgets {
                     title: config.title,
                     command: config.command,
                     popup_actions,
+                    fullscreen_key: config.fullscreen_key,
                     refresh: duration_or_default(config.refresh_secs, DEFAULT_REFRESH),
                     timeout,
                     position: config.position,
@@ -238,6 +241,7 @@ impl ClockWidgets {
             cancel,
             viewports: Vec::new(),
             active_widget: None,
+            fullscreen_widget: None,
             themes,
             theme_index: 0,
             groups,
@@ -263,6 +267,7 @@ impl ClockWidgets {
         }
         self.viewports.fill(Rect::default());
         self.active_widget = None;
+        self.fullscreen_widget = None;
     }
 
     pub(crate) fn tick(&mut self) {
@@ -366,6 +371,7 @@ impl ClockWidgets {
 
         self.group_index = (self.group_index + 1) % self.groups.len();
         self.active_widget = None;
+        self.fullscreen_widget = None;
     }
 
     fn current_group(&self) -> Option<&str> {
@@ -414,6 +420,11 @@ impl ClockWidgets {
             widget.visible = false;
         }
         if area.height == 0 || area.width == 0 {
+            return;
+        }
+
+        if let Some(index) = self.fullscreen_widget {
+            self.render_widget(index, area, buf, theme);
             return;
         }
 
@@ -475,11 +486,7 @@ impl ClockWidgets {
                 .split(row_area);
 
             for (&index, chunk) in row_indices.iter().take(row_count).zip(chunks.iter()) {
-                let viewport = padded_widget_area(*chunk);
-                self.viewports[index] = viewport;
-                let widget = &mut self.widgets[index];
-                widget.visible = true;
-                widget.render(viewport, buf, theme);
+                self.render_widget(index, *chunk, buf, theme);
             }
         }
 
@@ -494,12 +501,44 @@ impl ClockWidgets {
                 height,
             };
             bottom_y = bottom_y.saturating_add(height);
-            let viewport = padded_widget_area(band);
-            self.viewports[index] = viewport;
-            let widget = &mut self.widgets[index];
-            widget.visible = true;
-            widget.render(viewport, buf, theme);
+            self.render_widget(index, band, buf, theme);
         }
+    }
+
+    fn render_widget(&mut self, index: usize, area: Rect, buf: &mut Buffer, theme: ClockTheme) {
+        let viewport = padded_widget_area(area);
+        self.viewports[index] = viewport;
+        let widget = &mut self.widgets[index];
+        widget.visible = true;
+        widget.render(viewport, buf, theme);
+    }
+
+    /// Toggle fullscreen for the widget bound to `key`, returning whether the
+    /// key was handled. Overlapping keys resolve like popup actions do.
+    pub(crate) fn toggle_fullscreen(&mut self, key: char) -> bool {
+        // Checked first so the key always leaves fullscreen, even when the
+        // terminal is too small for the widget to count as visible.
+        if let Some(index) = self.fullscreen_widget {
+            if self.widgets[index].fullscreen_key == Some(key) {
+                self.fullscreen_widget = None;
+                return true;
+            }
+        }
+        let target = self
+            .find_visible_widget(|widget| (widget.fullscreen_key == Some(key)).then_some(()))
+            .map(|(index, ())| index);
+        if target.is_some() {
+            self.fullscreen_widget = target;
+        }
+        target.is_some()
+    }
+
+    pub(crate) fn exit_fullscreen(&mut self) {
+        self.fullscreen_widget = None;
+    }
+
+    pub(crate) fn is_fullscreen(&self) -> bool {
+        self.fullscreen_widget.is_some()
     }
 
     pub(crate) fn render_popup(
@@ -678,27 +717,26 @@ impl ClockWidgets {
     }
 
     fn popup_action_target(&self, key: char) -> Option<(usize, usize)> {
+        self.find_visible_widget(|widget| {
+            widget
+                .popup_actions
+                .iter()
+                .position(|action| action.key == key)
+        })
+    }
+
+    /// First match among visible widgets, trying the last mouse-scrolled widget
+    /// before the rest in config order.
+    fn find_visible_widget<T>(
+        &self,
+        matcher: impl Fn(&ClockWidget) -> Option<T>,
+    ) -> Option<(usize, T)> {
         self.active_widget
-            .filter(|&index| self.widgets.get(index).is_some_and(|widget| widget.visible))
-            .and_then(|index| {
-                self.widgets[index]
-                    .popup_actions
-                    .iter()
-                    .position(|action| action.key == key)
-                    .map(|action_index| (index, action_index))
-            })
-            .or_else(|| {
-                self.widgets
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, widget)| widget.visible)
-                    .find_map(|(widget_index, widget)| {
-                        widget
-                            .popup_actions
-                            .iter()
-                            .position(|action| action.key == key)
-                            .map(|action_index| (widget_index, action_index))
-                    })
+            .into_iter()
+            .chain(0..self.widgets.len())
+            .find_map(|index| {
+                let widget = self.widgets.get(index).filter(|widget| widget.visible)?;
+                matcher(widget).map(|found| (index, found))
             })
     }
 }
@@ -1391,6 +1429,7 @@ mod tests {
                     title: Some(String::new()),
                     command: vec!["self-header".to_string()],
                     popup_actions: Vec::new(),
+                    fullscreen_key: None,
                     refresh_secs: DEFAULT_WIDGET_REFRESH_SECS,
                     timeout_secs: DEFAULT_WIDGET_TIMEOUT_SECS,
                     position: WidgetPosition::Auto,
@@ -1400,6 +1439,7 @@ mod tests {
                     title: None,
                     command: vec!["fallback-command".to_string()],
                     popup_actions: Vec::new(),
+                    fullscreen_key: None,
                     refresh_secs: DEFAULT_WIDGET_REFRESH_SECS,
                     timeout_secs: DEFAULT_WIDGET_TIMEOUT_SECS,
                     position: WidgetPosition::Auto,
@@ -1409,6 +1449,7 @@ mod tests {
                     title: None,
                     command: Vec::new(),
                     popup_actions: Vec::new(),
+                    fullscreen_key: None,
                     refresh_secs: DEFAULT_WIDGET_REFRESH_SECS,
                     timeout_secs: DEFAULT_WIDGET_TIMEOUT_SECS,
                     position: WidgetPosition::Auto,
@@ -1823,6 +1864,7 @@ mod tests {
             title: Some(title.to_string()),
             command: vec![title.to_string()],
             popup_actions: Vec::new(),
+            fullscreen_key: None,
             refresh_secs: DEFAULT_WIDGET_REFRESH_SECS,
             timeout_secs: DEFAULT_WIDGET_TIMEOUT_SECS,
             position: WidgetPosition::Auto,
@@ -1975,6 +2017,72 @@ mod tests {
             widgets.popup.as_ref().map(|popup| popup.widget_index),
             Some(1)
         );
+    }
+
+    #[test]
+    fn fullscreen_key_toggles_only_its_widget() {
+        let mut github = widget_config("github");
+        github.fullscreen_key = Some('g');
+        let mut widgets = ClockWidgets::new(
+            vec![
+                widget_config("calendar"),
+                github,
+                bottom_widget_config("health"),
+            ],
+            default_themes(),
+        );
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buffer = Buffer::empty(area);
+        let visible = |widgets: &ClockWidgets| -> Vec<bool> {
+            widgets
+                .widgets
+                .iter()
+                .map(|widget| widget.visible)
+                .collect()
+        };
+
+        // Not on screen yet, so the key is left for other bindings.
+        assert!(!widgets.toggle_fullscreen('g'));
+
+        widgets.render(area, area, &mut buffer, default_clock_theme());
+        assert!(!widgets.toggle_fullscreen('x'));
+        assert!(widgets.toggle_fullscreen('g'));
+        widgets.render(area, area, &mut buffer, default_clock_theme());
+        assert_eq!(visible(&widgets), [false, true, false]);
+        assert_eq!(widgets.viewports[1], padded_widget_area(area));
+
+        assert!(widgets.toggle_fullscreen('g'));
+        widgets.render(area, area, &mut buffer, default_clock_theme());
+        assert_eq!(visible(&widgets), [true, true, true]);
+    }
+
+    #[test]
+    fn fullscreen_ends_when_layout_changes_or_area_is_empty() {
+        let mut config = grouped_widget_config("github", Some("one"));
+        config.fullscreen_key = Some('f');
+        let mut widgets = ClockWidgets::new(
+            vec![config, grouped_widget_config("weather", Some("two"))],
+            default_themes(),
+        );
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buffer = Buffer::empty(area);
+        widgets.render(area, area, &mut buffer, default_clock_theme());
+
+        assert!(widgets.toggle_fullscreen('f'));
+        widgets.render(Rect::default(), area, &mut buffer, default_clock_theme());
+        assert!(widgets.toggle_fullscreen('f'));
+        assert!(!widgets.is_fullscreen());
+
+        widgets.render(area, area, &mut buffer, default_clock_theme());
+        assert!(widgets.toggle_fullscreen('f'));
+        widgets.cycle_group();
+        assert!(!widgets.is_fullscreen());
+
+        widgets.cycle_group();
+        widgets.render(area, area, &mut buffer, default_clock_theme());
+        assert!(widgets.toggle_fullscreen('f'));
+        widgets.hide_all();
+        assert!(!widgets.is_fullscreen());
     }
 
     #[test]

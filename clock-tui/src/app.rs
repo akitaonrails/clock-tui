@@ -441,6 +441,7 @@ impl App {
                 KeyCode::Char('T') => w.cycle_widget_theme(),
                 KeyCode::Char('g') => w.cycle_widget_group(),
                 KeyCode::Char('z') => w.toggle_widgets(),
+                KeyCode::Esc => w.exit_widget_fullscreen(),
                 KeyCode::Home => w.scroll_active_widget_to_top(),
                 KeyCode::End => w.scroll_active_widget_to_bottom(),
                 KeyCode::PageUp => w.scroll_active_widget_by_page(-1),
@@ -452,6 +453,17 @@ impl App {
         } else if let Some(w) = self.stopwatch.as_mut() {
             handle_key(w, key);
         }
+    }
+
+    /// Toggle fullscreen for the clock widget bound to `key`. Returns whether
+    /// a widget claimed the key.
+    pub fn toggle_widget_fullscreen(&mut self, key: KeyCode) -> bool {
+        let KeyCode::Char(key) = key else {
+            return false;
+        };
+        self.clock
+            .as_mut()
+            .is_some_and(|clock| clock.toggle_widget_fullscreen(key))
     }
 
     pub fn open_widget_popup_action(&mut self, key: KeyCode) -> bool {
@@ -1017,6 +1029,7 @@ mod tests {
                 args: vec!["details".to_string()],
                 timeout_secs: None,
             }],
+            fullscreen_key: Some('g'),
             refresh_secs: 900,
             timeout_secs: 30,
             position: WidgetPosition::Auto,
@@ -1047,6 +1060,21 @@ mod tests {
         app.on_widget_popup_key(KeyCode::Esc);
         assert!(!app.has_widget_popup_open());
         assert!(!app.open_widget_popup_action(KeyCode::F(1)));
+
+        // The widget title only reaches the top rows when the clock is gone.
+        let is_fullscreen = |app: &mut App| {
+            let mut buffer = Buffer::empty(area);
+            app.clock.as_mut().unwrap().render(area, &mut buffer);
+            (0..3).any(|y| {
+                let row: String = (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
+                row.contains("Diagnostics")
+            })
+        };
+        assert!(!is_fullscreen(&mut app));
+        assert!(app.toggle_widget_fullscreen(KeyCode::Char('g')));
+        assert!(is_fullscreen(&mut app));
+        app.on_key(KeyCode::Esc);
+        assert!(!is_fullscreen(&mut app));
     }
 
     #[test]

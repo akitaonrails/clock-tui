@@ -219,6 +219,7 @@ Each widget supports:
 - `position`: `"auto"` (default, widget row) or `"bottom"` (full-width band below the row, sized to content)
 - `group`: optional group name; widgets in the same group are shown together and swapped as a set with `g` (see [Widget groups](#widget-groups))
 - `popup_actions`: optional key bindings that run a command and show its output over the clock
+- `fullscreen_key`: optional key that toggles the widget to fill the whole terminal (see [Fullscreen widgets](#fullscreen-widgets))
 
 `widget_themes` controls the clock-mode theme cycle. For built-in app palettes (`default`, `evangelion`, and `nerv`), the app themes the clock digits, date/header text, and widget base/chrome styles itself, and also injects the current theme name into every widget subprocess as `TCLOCK_WIDGET_THEME`. `tclock --theme nerv` or `TCLOCK_WIDGET_THEME=nerv tclock` chooses the initial theme and keeps the configured cycle order after it. Other names are still passed to widget commands, but the app UI falls back to default styling unless that palette is added to `tclock` too. Theme names are a contract between your config and the widget commands: a command must understand the name it receives if it wants to match its internal ANSI palette.
 
@@ -249,6 +250,22 @@ args = ["--details"]    # appended to service-monitor
 ```
 
 The binding is active only while its widget is visible. If visible widgets share a key, the last widget scrolled with the mouse wins; otherwise the first matching widget in config order does. Widget actions take precedence over the clock's mode-switch keys when deliberately assigned the same character. Inside a popup, use the mouse wheel, arrow keys, `PageUp`/`PageDown`, `Home`, or `End` to scroll, and `Esc` to close it.
+
+### Fullscreen widgets
+
+Set `fullscreen_key` to let one widget take over the whole terminal, hiding the clock and every other widget:
+
+```toml
+[[clock.widgets]]
+title = "GitHub pending"
+command = "ghpending"
+refresh_secs = 900
+fullscreen_key = "g"
+```
+
+Press the key again, or `Esc`, to go back. The widget keeps its current output, so nothing is rerun, and it keeps refreshing on schedule; the hidden widgets pause until you return. Scrolling and `Shift+T` work as usual.
+
+Any single character except `q` works. Like popup actions, the key is active only while its widget is visible and wins over built-in keys, so binding `g` replaces group cycling while that widget is on screen. If you use widget groups, pick another key. When a fullscreen key and a popup action share a character, fullscreen wins.
 
 ### Widget groups
 
@@ -351,6 +368,7 @@ show_date = true
 title = "GitHub pending"
 command = "ghpending"
 refresh_secs = 900
+fullscreen_key = "g"
 
 [[clock.widgets]]
 title = "Google Calendar"

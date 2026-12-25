@@ -67,6 +67,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::Key(key) => match key.code {
                     KeyCode::Char('q') => break,
                     _ if app.has_widget_popup_open() => app.on_widget_popup_key(key.code),
+                    _ if app.toggle_widget_fullscreen(key.code) => {}
                     _ if app.open_widget_popup_action(key.code) => {}
                     KeyCode::Char(' ') => app.on_key(KeyCode::Char(' ')),
                     // Display flags given on the command line (title,
@@ -83,6 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     KeyCode::Char('T')
                     | KeyCode::Char('g')
                     | KeyCode::Char('z')
+                    | KeyCode::Esc
                     | KeyCode::Home
                     | KeyCode::End
                     | KeyCode::PageUp
