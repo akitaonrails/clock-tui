@@ -58,6 +58,10 @@ impl Clock {
         self.widgets.scroll_at(column, row, delta);
     }
 
+    pub(crate) fn hover_widget_at(&mut self, column: u16, row: u16) {
+        self.widgets.on_mouse_move(column, row);
+    }
+
     pub(crate) fn scroll_widget_popup(&mut self, delta: i16) {
         self.widgets.scroll_popup(delta);
     }
@@ -103,6 +107,10 @@ impl Clock {
 
     pub(crate) fn close_widget_popup(&mut self) {
         self.widgets.close_popup();
+    }
+
+    pub(crate) fn refresh_widget_popup(&mut self) {
+        self.widgets.refresh_popup();
     }
 
     pub(crate) fn has_widget_popup_open(&self) -> bool {
@@ -152,6 +160,7 @@ impl Clock {
         } else if self.widgets.is_fullscreen() {
             let theme = self.current_theme();
             self.widgets.render(area, area, buf, theme);
+            self.widgets.render_tooltip(area, buf, theme);
             self.widgets.render_popup(area, buf, theme);
         } else {
             let layout = clock_widgets_layout(area, time_str.chars().count(), header.is_some());
@@ -159,6 +168,7 @@ impl Clock {
             self.render_clock(layout.clock_area, buf, time_str, header, layout.clock_size);
             let theme = self.current_theme();
             self.widgets.render(layout.widgets_area, area, buf, theme);
+            self.widgets.render_tooltip(area, buf, theme);
             self.widgets.render_popup(area, buf, theme);
         }
     }

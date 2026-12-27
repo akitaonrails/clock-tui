@@ -94,6 +94,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::ScrollDown => app.on_mouse_scroll(mouse.column, mouse.row, 1),
                     MouseEventKind::ScrollUp => app.on_mouse_scroll(mouse.column, mouse.row, -1),
+                    MouseEventKind::Moved => app.on_mouse_move(mouse.column, mouse.row),
                     _ => {}
                 },
                 _ => {}

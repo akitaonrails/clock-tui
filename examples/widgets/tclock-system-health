@@ -1,34 +1,37 @@
 #!/usr/bin/env bash
-# tclock-system-health — system-health status block for a tclock clock widget.
+# tclock-system-health — slim system-health HUD & btop-style monitor for tclock.
 #
-# Renders a compact ANSI dashboard designed for a full-width bottom widget
-# (position = "bottom", title = ""): a one-line title+verdict header, paired
-# two-column status rows, and a full-width btrfs maintenance row.
+# Default mode renders a slim 2–3 line telemetry HUD designed for a full-width
+# bottom widget (position = "bottom", title = ""):
 #
-#   left column   scheduled protection jobs, in the order given on the
-#                 command line (--timer / --snapshots)
-#   right column  live state: system (zombies/load/mem/swap), services (core
-#                 desktop daemons), jobs (user timers + failed units), storage
-#                 (per-filesystem usage)
-#   bottom row    btrfs: scrub age per filesystem, fstrim age, allocation
-#                 pressure (balance indicator), device I/O error counters
+#   line 1   hairline verdict bar with overall health, alert summary, and [d] hint
+#   line 2   live vitals with icons & proportional mini-meters: load, mem/swap,
+#            storage (fullest mount), core desktop services, systemd jobs,
+#            optional updates, and stray zombies when present
+#   line 3   protection & btrfs strip (scheduled timers, timeshift snapshots,
+#            and btrfs scrub/trim/allocation/I/O summary — omitted when absent)
+#
+# Details mode (--details, intended for the `d` popup action) renders a framed,
+# btop-inspired system monitor with live CPU/load and dual-segment RAM/Swap
+# meters, per-mount storage bars, Btrfs health gauges, service matrix,
+# scheduled jobs & snapshots, top CPU/RAM processes, and full fault diagnostics
+# (flagged alerts, failed/retained systemd units + journal excerpts, zombies).
 #
 # Everything is read without root: systemd unit properties via systemctl,
 # btrfs device stats / filesystem usage (both work unprivileged), df, ps,
-# /proc, and grub-btrfs.cfg (world-readable, rewritten on snapshot events).
+# /proc, /sys, and grub-btrfs.cfg (world-readable, rewritten on snapshot events).
 #
 # Host specifics are flags, so the script itself stays machine-agnostic.
-# No btrfs? The bottom row disappears by itself (or force it off with
+# No btrfs? The btrfs strip/panel disappears by itself (or force it off with
 # --no-btrfs). No restic/backup timer? Just don't pass a --timer for it.
 # No timeshift? Skip --snapshots. Every section degrades independently.
 #
-# Zero-config: with no --timer/--snapshots flags, the left column is
-# auto-detected — user timers whose names look like backup tools (restic,
-# borg, kopia, btrbk, *backup*, ...) are shown with a staleness window
-# derived from each timer's own period, and the snapshot line appears when
-# grub-btrfs.cfg contains timeshift snapshots. Removable media under
-# /run/media and /media are excluded from storage unless you pass your own
-# --exclude-mount flags.
+# Zero-config: with no --timer/--snapshots flags, scheduled protection jobs are
+# auto-detected — user timers whose names look like backup tools (restic, borg,
+# kopia, btrbk, *backup*, ...) are shown with a staleness window derived from
+# each timer's own period, and the snapshot check appears when grub-btrfs.cfg
+# contains timeshift snapshots. Removable media under /run/media and /media are
+# excluded from storage unless you pass your own --exclude-mount flags.
 #
 # Example (wrap host flags in a small script on your PATH):
 #   tclock-system-health \
@@ -40,27 +43,33 @@
 # Options:
 #   --timer LABEL:UNIT[:STALE_HOURS[:NAME]]
 #                                   report a systemd *user* timer (repeatable;
-#                                   order defines the left column). UNIT is the
-#                                   base unit name; .timer/.service suffixes are
-#                                   accepted and stripped. STALE_HOURS defaults
-#                                   to auto (timer period + 50%); NAME is an
-#                                   optional short display name
-#   --snapshots                     insert the timeshift snapshot line at this
-#                                   point of the left column
-#   --grub-btrfs-cfg PATH           snapshot source (default
-#                                   /boot/grub/grub-btrfs.cfg)
+#                                   order defines the protection strip). UNIT is
+#                                   the base unit name; .timer/.service suffixes
+#                                   are accepted and stripped. STALE_HOURS
+#                                   defaults to auto (timer period + 50%); NAME
+#                                   is an optional short display name
+#   --snapshots                     include the system snapshot check (auto-
+#                                   detects Limine/Snapper via /boot/limine.conf
+#                                   or Timeshift via /boot/grub/grub-btrfs.cfg)
+#   --limine-conf PATH              Limine/Snapper snapshot source (default
+#                                   /boot/limine.conf)
+#   --grub-btrfs-cfg PATH           Timeshift/grub-btrfs snapshot source
+#                                   (default /boot/grub/grub-btrfs.cfg)
 #   --snapshot-max N                warn when more than N snapshots are kept
 #                                   (pruning likely broken; default 26)
-#   --service LABEL:SCOPE:UNIT      service row: check a systemd unit, where
+#   --snapshot-stale-hours N        warn when newest Limine/Snapper snapshot is
+#                                   older than N hours (default 0: informational,
+#                                   since Snapper snapshots are upgrade-triggered)
+#   --service LABEL:SCOPE:UNIT      service check: check a systemd unit, where
 #                                   SCOPE is user or system (repeatable; the
 #                                   first one replaces the default desktop set)
-#   --no-services                   omit the service row
+#   --no-services                   omit the service check
 #   --mem-warn N / --mem-crit N     memory thresholds in percent (95 / 98)
 #   --meminfo PATH                  memory statistics source
 #                                   (default /proc/meminfo)
-#   --updates                       add a pending-update count to the system
-#                                   row (opts in; runs checkupdates, which
-#                                   syncs a temporary package database)
+#   --updates                       add a pending-update count (opts in; runs
+#                                   checkupdates, which syncs a temporary
+#                                   package database)
 #   --updates-warn N                raise the verdict once N or more updates
 #                                   are pending (default 0: informational only)
 #   --exclude-mount PREFIX          storage: ignore mounts under PREFIX
@@ -71,22 +80,28 @@
 #                                   cgroups are always benign — containers
 #                                   without an init never reap)
 #   --disk-warn N / --disk-crit N   storage usage thresholds (default 85 / 95)
-#   --left-col N                    left column visible width (default 44)
-#   --single-column                 stack all rows instead of pairing
-#   --no-btrfs                      omit the btrfs row even if btrfs is mounted
-#   --details                       open with the list of problems behind the
-#                                   dashboard verdict, then explain units and
-#                                   timer jobs, services, zombies/load/memory/
-#                                   swap, timeshift snapshots, scheduled jobs,
-#                                   storage pressure, and btrfs allocation/I/O
-#                                   state (intended for a tclock popup action)
+#   --left-col N                    compatibility option (validated >= 20)
+#   --single-column                 stack HUD metrics vertically for narrow panes
+#   --no-btrfs                      omit btrfs checks even if btrfs is mounted
+#   --details                       render the btop-style system monitor popup
+#                                   with flagged alerts, hardware/storage/btrfs
+#                                   meters, services, jobs, top processes, and
+#                                   unit/error diagnostics
 #   --title TEXT                    header title (default "System Health")
 #   --theme NAME                    color theme: default, evangelion, nerv
 #                                   (default: default;
 #                                   or $TCLOCK_SYSTEM_HEALTH_THEME, falling back
 #                                   to generic $TCLOCK_WIDGET_THEME from tclock)
+#   --icons MODE                    icon set: auto, nerd, unicode, ascii
+#                                   (default: auto; or $TCLOCK_SYSTEM_HEALTH_ICONS
+#                                   / $TCLOCK_WIDGET_ICONS)
+#   --width N                       target render width in columns (default:
+#                                   $TCLOCK_WIDGET_WIDTH / $COLUMNS)
+#   --tooltips                      emit OSC 777 hover tooltips for tclock
+#                                   (auto-enabled when $TCLOCK_WIDGET_TOOLTIPS=1)
 #   --list-themes                   print available themes and exit
 set -u
+shopt -s extglob
 export LC_ALL=C
 
 ME=${0##*/}
@@ -108,39 +123,58 @@ probe() {
 # Theme contract for contributors:
 #   - Set semantic colors G/Y/R for ok/warn/error values.
 #   - Set D/B/N for dim, title emphasis, and reset.
-#   - Set LBL for section labels.
+#   - Set LBL for section labels, BRD for box frames/hairlines, TRK for empty
+#     meter tracks, ACC for secondary telemetry accents (cache/host), and HI
+#     for crisp numeric values.
 #   - Rebuild OK/WA/ER glyphs from those colors.
 sgr() { printf '\033[%sm' "$1"; }
 
 theme_default() {
-  G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; D=$'\033[2m'; B=$'\033[1m'; N=$'\033[0m'
-  LBL=$'\033[1;36m'                       # bold cyan: section labels, contrasts with values
+  G=$(sgr '38;5;78')       # fresh emerald
+  Y=$(sgr '38;5;214')      # warm amber
+  R=$(sgr '38;5;203')      # coral signal red
+  D=$'\033[2m'
+  B=$(sgr '1;38;5;255')    # crisp bold white
+  N=$'\033[0m'
+  LBL=$(sgr '1;38;5;81')   # sky cyan section labels
+  BRD=$(sgr '38;5;240')    # slate box borders
+  TRK=$(sgr '38;5;238')    # subtle empty bar track
+  ACC=$(sgr '38;5;75')     # steel blue secondary telemetry
+  HI=$(sgr '38;5;252')     # bright value text
   OK="${G}✔${N}"; WA="${Y}▲${N}"; ER="${R}✖${N}"
 }
 
 theme_evangelion() {
   # Original Evangelion-inspired terminal palette: deep purple labels,
   # tactical orange warnings, EVA green success, and alarm red failures.
-  G=$(sgr '38;5;118')     # EVA green
-  Y=$(sgr '38;5;208')     # NERV orange
-  R=$(sgr '38;5;196')     # alarm red
-  D=$(sgr '38;5;103')     # muted lavender
-  B=$(sgr '1;38;5;171')   # bold purple title
+  G=$(sgr '38;5;118')      # EVA green
+  Y=$(sgr '38;5;208')      # NERV orange
+  R=$(sgr '38;5;196')      # alarm red
+  D=$(sgr '38;5;103')      # muted lavender
+  B=$(sgr '1;38;5;171')    # bold orchid title
   N=$'\033[0m'
-  LBL=$(sgr '1;38;5;99')  # purple section labels
+  LBL=$(sgr '1;38;5;99')   # Unit-01 purple section labels
+  BRD=$(sgr '38;5;61')     # deep indigo frame
+  TRK=$(sgr '38;5;239')    # dark recessed track
+  ACC=$(sgr '38;5;141')    # soft amethyst cache/secondary
+  HI=$(sgr '38;5;254')     # bright value text
   OK="${G}◆${N}"; WA="${Y}△${N}"; ER="${R}▣${N}"
 }
 
 theme_nerv() {
   # Screenshot-matched NERV terminal palette: amber/orange UI language,
-  # neon green status accents, and emergency red failures.
-  G=$(sgr '38;5;48')      # neon green
-  Y=$(sgr '38;5;214')     # amber warning
-  R=$(sgr '38;5;196')     # emergency red
-  D=$(sgr '38;5;242')     # dim neutral gray
-  B=$(sgr '1;38;5;214')   # bold amber title
+  # neon green status accents, burnt-amber frames, and emergency red failures.
+  G=$(sgr '38;5;48')       # neon phosphor mint
+  Y=$(sgr '38;5;214')      # MAGI amber warning
+  R=$(sgr '38;5;196')      # emergency red
+  D=$(sgr '38;5;242')      # dim neutral gray
+  B=$(sgr '1;38;5;214')    # bold amber title
   N=$'\033[0m'
-  LBL=$(sgr '1;38;5;208') # bold orange section labels
+  LBL=$(sgr '1;38;5;208')  # tactical orange section labels
+  BRD=$(sgr '38;5;130')    # burnt amber frame
+  TRK=$(sgr '38;5;238')    # dark recessed track
+  ACC=$(sgr '38;5;178')    # warm gold secondary telemetry
+  HI=$(sgr '38;5;223')     # warm ivory value text
   OK="${G}◆${N}"; WA="${Y}▲${N}"; ER="${R}▣${N}"
 }
 
@@ -161,9 +195,104 @@ apply_theme() {
   esac
 }
 
+# ---------- icons ----------
+# All glyphs in nerd and unicode modes are strictly 1-cell BMP codepoints so
+# box-drawing borders align cleanly across Ghostty, Kitty, Alacritty, Foot,
+# tmux, and ratatui's unicode-width measurement.
+detect_icon_mode() {
+  local mode=$1
+  if [ "$mode" != auto ]; then
+    printf '%s' "$mode"
+    return
+  fi
+  if command -v fc-match >/dev/null 2>&1; then
+    if probe 2 fc-match monospace 2>/dev/null | grep -qi 'nerd'; then
+      printf 'nerd'
+      return
+    fi
+  fi
+  printf 'unicode'
+}
+
+apply_icons() {
+  local resolved
+  resolved=$(detect_icon_mode "$1")
+  ICON_MODE_RESOLVED=$resolved
+  # Always encode Nerd Font glyphs under UTF-8 regardless of global LC_ALL=C,
+  # otherwise Bash leaves $'\uXXXX' escapes as literal backslash text.
+  local LC_ALL=C.UTF-8
+  case "$resolved" in
+    nerd)
+      IC_HEALTH=$(printf '\uf21e')   # heartbeat
+      IC_CPU=$(printf '\uf4bc')      # cpu chip
+      IC_MEM=$(printf '\uefc5')      # ram stick
+      IC_DISK=$(printf '\uf0a0')     # drive
+      IC_BTRFS=$(printf '\uf1c0')    # storage cylinder
+      IC_SVC=$(printf '\uf233')      # server stack
+      IC_JOBS=$(printf '\uf017')     # clock
+      IC_BACKUP=$(printf '\uf132')   # shield
+      IC_SNAP=$(printf '\uf1da')     # history
+      IC_CLEAN=$(printf '\uf1f8')    # cleanup
+      IC_UPD=$(printf '\uf487')      # package
+      IC_TEMP=$(printf '\uf2c9')     # thermometer
+      IC_ZOMBIE=$(printf '\uf188')   # bug/zombie
+      IC_PROC=$(printf '\uf0e7')     # activity
+      IC_UNIT=$(printf '\uf013')     # gear
+      IC_HOST=$(printf '\uf109')     # host
+      IC_ALERT=$(printf '\uf071')    # alert
+      IC_TUNE=$(printf '\uf1de')     # sliders / settings
+      B_TL='╭'; B_TR='╮'; B_BL='╰'; B_BR='╯'; B_H='─'; B_V='│'
+      BAR_FULL='█'; BAR_HALF='▌'; BAR_CACHE='▓'; BAR_EMPTY='░'
+      THIN_FULL='━'; THIN_EMPTY='─'
+      ELLIP='…'
+      ;;
+    unicode)
+      IC_HEALTH='◈'
+      IC_CPU='❖'
+      IC_MEM='▤'
+      IC_DISK='◫'
+      IC_BTRFS='⬡'
+      IC_SVC='◎'
+      IC_JOBS='◷'
+      IC_BACKUP='⬟'
+      IC_SNAP='↺'
+      IC_CLEAN='✧'
+      IC_UPD='↑'
+      IC_TEMP='◦'
+      IC_ZOMBIE='⊘'
+      IC_PROC='▸'
+      IC_UNIT='⌘'
+      IC_HOST='▣'
+      IC_ALERT='▲'
+      IC_TUNE='≡'
+      B_TL='╭'; B_TR='╮'; B_BL='╰'; B_BR='╯'; B_H='─'; B_V='│'
+      BAR_FULL='█'; BAR_HALF='▌'; BAR_CACHE='▓'; BAR_EMPTY='░'
+      THIN_FULL='━'; THIN_EMPTY='─'
+      ELLIP='…'
+      ;;
+    ascii)
+      IC_HEALTH=''; IC_CPU=''; IC_MEM=''; IC_DISK=''; IC_BTRFS=''
+      IC_SVC=''; IC_JOBS=''; IC_BACKUP=''; IC_SNAP=''; IC_CLEAN=''
+      IC_UPD=''; IC_TEMP=''; IC_ZOMBIE=''; IC_PROC=''; IC_UNIT=''
+      IC_HOST=''; IC_ALERT='!'; IC_TUNE=''
+      B_TL='+'; B_TR='+'; B_BL='+'; B_BR='+'; B_H='-'; B_V='|'
+      BAR_FULL='#'; BAR_HALF='='; BAR_CACHE=':'; BAR_EMPTY='.'
+      THIN_FULL='='; THIN_EMPTY='-'
+      ELLIP='~'
+      OK="${G}+${N}"; WA="${Y}!${N}"; ER="${R}x${N}"
+      ;;
+    *)
+      die "unknown icon mode: $1 (expected: auto, nerd, unicode, ascii)" ;;
+  esac
+}
+
 # ---------- configuration (defaults + flags) ----------
 GRUB_BTRFS_CFG=/boot/grub/grub-btrfs.cfg
+GRUB_BTRFS_SET=0
+LIMINE_CONF=/boot/limine.conf
+LIMINE_CONF_SET=0
 SNAPSHOT_MAX=26
+SNAPSHOT_STALE_HOURS=0
 DISK_WARN=85
 DISK_CRIT=95
 MEM_WARN=95
@@ -178,7 +307,10 @@ NO_BTRFS=0
 DETAILS=0
 TITLE="System Health"
 THEME=${TCLOCK_SYSTEM_HEALTH_THEME:-${TCLOCK_WIDGET_THEME:-default}}
-LEFT_SPEC=()          # ordered left-column entries: "timer:LABEL:UNIT:STALE" | "snapshots"
+ICONS=${TCLOCK_SYSTEM_HEALTH_ICONS:-${TCLOCK_WIDGET_ICONS:-auto}}
+TOOLTIPS_ENABLED=${TCLOCK_WIDGET_TOOLTIPS:-0}
+WIDTH_ARG=""
+LEFT_SPEC=()          # ordered scheduled protection entries: "timer:LABEL:UNIT:STALE:NAME" | "snapshots"
 EXCLUDE_MOUNTS=()
 BENIGN_ZOMBIES=(uwsm-app systemctl)
 BENIGN_ZOMBIES_SET=0
@@ -202,8 +334,10 @@ while [ $# -gt 0 ]; do
         || die "--timer STALE_HOURS must be a number or 'auto', got '$t_stale'"
       LEFT_SPEC+=("timer:$t_label:$t_unit:$t_stale:${t_name-}"); shift 2 ;;
     --snapshots)      LEFT_SPEC+=("snapshots"); shift ;;
-    --grub-btrfs-cfg) need_val "$1" "${2-}"; GRUB_BTRFS_CFG=$2; shift 2 ;;
+    --limine-conf)    need_val "$1" "${2-}"; LIMINE_CONF=$2; LIMINE_CONF_SET=1; shift 2 ;;
+    --grub-btrfs-cfg) need_val "$1" "${2-}"; GRUB_BTRFS_CFG=$2; GRUB_BTRFS_SET=1; shift 2 ;;
     --snapshot-max)   need_val "$1" "${2-}"; is_uint "$2" || die "--snapshot-max must be a number"; SNAPSHOT_MAX=$2; shift 2 ;;
+    --snapshot-stale-hours) need_val "$1" "${2-}"; is_uint "$2" || die "--snapshot-stale-hours must be a number"; SNAPSHOT_STALE_HOURS=$2; shift 2 ;;
     --service)
       need_val "$1" "${2-}"
       IFS=: read -r s_label s_scope s_unit s_extra <<<"$2"
@@ -233,6 +367,9 @@ while [ $# -gt 0 ]; do
     --details)        DETAILS=1; shift ;;
     --title)          need_val "$1" "${2-}"; TITLE=$2; shift 2 ;;
     --theme)          need_val "$1" "${2-}"; THEME=$2; shift 2 ;;
+    --icons)          need_val "$1" "${2-}"; ICONS=$2; shift 2 ;;
+    --width)          need_val "$1" "${2-}"; is_uint "$2" || die "--width must be a number"; WIDTH_ARG=$2; shift 2 ;;
+    --tooltips)       TOOLTIPS_ENABLED=1; shift ;;
     --list-themes)    list_themes; exit 0 ;;
     -h|--help)        awk 'NR >= 2 && /^set -u$/ { exit } NR >= 2 { sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
@@ -243,6 +380,19 @@ done
 [ "$LEFT_COL" -ge 20 ] || die "--left-col must be at least 20"
 command -v systemctl >/dev/null 2>&1 || die "systemctl is required"
 apply_theme "$THEME"
+apply_icons "$ICONS"
+
+# Target layout width: explicit --width, then TCLOCK_WIDGET_WIDTH from tclock,
+# then COLUMNS, then a crisp default.
+resolve_width() {
+  local raw=$WIDTH_ARG fallback=$1 max_w=${2:-260}
+  if [ -z "$raw" ] && is_uint "${TCLOCK_WIDGET_WIDTH-}"; then raw=$TCLOCK_WIDGET_WIDTH; fi
+  if [ -z "$raw" ] && is_uint "${COLUMNS-}"; then raw=$COLUMNS; fi
+  if ! is_uint "$raw" || [ "$raw" -eq 0 ]; then raw=$fallback; fi
+  [ "$raw" -lt 60 ] && raw=60
+  [ "$raw" -gt "$max_w" ] && raw=$max_w
+  printf '%d' "$raw"
+}
 
 # default service row: the desktop daemons worth knowing about, each at the
 # scope systemd actually defines it in. NetworkManager and bluetooth are
@@ -261,7 +411,7 @@ fi
 # default exclusions: removable media (override by passing any --exclude-mount)
 [ ${#EXCLUDE_MOUNTS[@]} -eq 0 ] && EXCLUDE_MOUNTS=(/run/media /media)
 
-# zero-config: detect common setups when no left-column flags were given
+# zero-config: detect common setups when no protection flags were given
 if [ ${#LEFT_SPEC[@]} -eq 0 ]; then
   while read -r t_unit; do
     t_unit=${t_unit%.timer}
@@ -271,15 +421,21 @@ if [ ${#LEFT_SPEC[@]} -eq 0 ]; then
         LEFT_SPEC+=("timer:${t_unit:0:8}:$t_unit:auto:") ;;
     esac
   done < <(probe 5 systemctl --user list-timers --no-legend 2>/dev/null | awk '{print $(NF-1)}')
-  grep -qs 'timeshift-btrfs/snapshots/' "$GRUB_BTRFS_CFG" && LEFT_SPEC+=("snapshots")
+  if [ "$GRUB_BTRFS_SET" = 1 ]; then
+    grep -qs 'timeshift-btrfs/snapshots/' "$GRUB_BTRFS_CFG" 2>/dev/null && LEFT_SPEC+=("snapshots")
+  elif [ "$LIMINE_CONF_SET" = 1 ]; then
+    [ -r "$LIMINE_CONF" ] && grep -qs '//Snapshots' "$LIMINE_CONF" && LEFT_SPEC+=("snapshots")
+  elif [ -r "$LIMINE_CONF" ] && grep -qs '//Snapshots' "$LIMINE_CONF"; then
+    LEFT_SPEC+=("snapshots")
+  elif grep -qs 'timeshift-btrfs/snapshots/' "$GRUB_BTRFS_CFG" 2>/dev/null; then
+    LEFT_SPEC+=("snapshots")
+  fi
 fi
 
-# ---------- shared state + helpers ----------
+# ---------- shared state + formatting helpers ----------
 worst=0                                   # 0 ok, 1 warn, 2 crit
 bump() { [ "$1" -gt "$worst" ] && worst=$1; }
 
-# Every check that raises the verdict also records *why*, so the --details
-# popup can open with the same list of problems the dashboard summarised.
 # FINDINGS entries: "LEVEL<TAB>SECTION<TAB>MESSAGE" (message may carry ANSI).
 FINDINGS=()
 flag() {
@@ -288,53 +444,378 @@ flag() {
   FINDINGS+=("$lvl"$'\t'"$section"$'\t'"$*")
   bump "$lvl"
 }
-# Per-section facts gathered by the dashboard functions, replayed in details.
+
 SEP=$'\x1f'          # field separator that survives empty fields (tabs collapse in read)
-TIMER_INFO=()        # "LABEL SEP UNIT SEP STATUS SEP LAST SEP NEXT SEP NOTE SEP GLYPH"
+
+# Structured telemetry gathered once, consumed by both the slim HUD and the
+# btop-style details monitor.
+TIMER_INFO=()        # "LABEL SEP UNIT SEP STATUS SEP LAST SEP NEXT SEP NOTE SEP GLYPH SEP SEV SEP SHORT"
 ZOMBIES=()           # "PID<TAB>COMM<TAB>PPID<TAB>PARENT_COMM<TAB>benign|stray"
+ZOMBIE_STRAY=0; ZOMBIE_BENIGN=0
+SNAP_ENABLED=0
+SNAP_BACKEND=""      # limine | timeshift
+SNAP_SOURCE=""       # path evaluated
 SNAP_STATUS=""       # missing-cfg | none | ok | late | stale
-SNAP_NEWEST=""; SNAP_COUNT=0; SNAP_AGE_H=0
-SYS_LOAD="?"; SYS_CORES="?"; SYS_MEM="?"; SYS_SWAP=""
+SNAP_NEWEST=""; SNAP_COUNT=0; SNAP_AGE_H=0; SNAP_AGE_STR=""; SNAP_SEV=0
+SYS_LOAD="?"; SYS_LOAD5="?"; SYS_LOAD15="?"; SYS_TASKS=""
+SYS_CORES="?"; SYS_MEM="?"; SYS_SWAP=""
+MEM_TOTAL_B=0; MEM_USED_B=0; MEM_AVAIL_B=0; MEM_CACHE_B=0; MEM_CACHE_PCT=0
+SWAP_TOTAL_B=0; SWAP_USED_B=0
+SYS_CPU_PCT=""; SYS_CPU_USR=""; SYS_CPU_SYS=""; SYS_CPU_IO=""
+SYS_TEMP=""
+SET_POWER_PROFILE=""; SET_CPU_GOV=""; SET_CPU_EPP=""; SET_CPU_DRV=""; SET_CPU_BOOST=""
+SET_SLEEP_MODE=""; SET_IDLE_STATE=""; SET_INHIBIT_BLOCKS=""; SET_LOGIND_POLICY=""
+SET_SWAPPINESS=""; SET_ZRAM=""; SET_IO_SCHED=""; SET_GPU=""
 UPDATES_STATE=""     # empty when --updates is off; else a count or "unknown"
-SERVICE_INFO=()      # "LABEL SEP SEVERITY SEP STATUS SEP NOTE"
-SERVICES_UNKNOWN=0
+SERVICE_INFO=()      # "LABEL SEP SEVERITY SEP STATUS SEP NOTE SEP SCOPE SEP UNIT"
+SERVICES_UNKNOWN=0; SERVICES_ACTIVE=0; SERVICES_TOTAL=0; SERVICES_OFF=0; SERVICES_FAIL=0; SERVICES_WARN=0
+JOBS_TIMERS=0; JOBS_FAILED_U=0; JOBS_FAILED_S=0; JOBS_RETAINED_U=0; JOBS_RETAINED_S=0
+JOBS_BAD=""; JOBS_UNKNOWN=0; JOBS_SEV=0
+STORAGE_INFO=()      # "DEV SEP SIZE SEP USED SEP AVAIL SEP PCT SEP MNT SEP NAME SEP LVL"
+STORAGE_WORST_NAME=""; STORAGE_WORST_PCT=0; STORAGE_WORST_LVL=0; STORAGE_OVER_COUNT=0
+BTRFS_PRESENT=0
+BTRFS_INFO=()        # "MNT SEP LABEL SEP USED_PCT SEP STATE SEP UNALLOC_PCT SEP SIZE SEP UNALLOC SEP FREE SEP SCRUB_DAYS SEP SCRUB_RES SEP ERRORS"
+BTRFS_TRIM_DAYS=""; BTRFS_TRIM_RES=""; BTRFS_TOTAL_ERRS=0; BTRFS_IO_UNKNOWN=0
+BTRFS_ALLOC_LABEL=""; BTRFS_ALLOC_PCT=101; BTRFS_ALLOC_STATE="ok"; BTRFS_SEV=0
 
 now_s=$(date +%s)
 age_hours() { echo $(( (now_s - $(date -d "$1" +%s 2>/dev/null || echo "$now_s")) / 3600 )); }
 age_days()  { echo $(( (now_s - $(date -d "$1" +%s 2>/dev/null || echo "$now_s")) / 86400 )); }
 
 human_bytes() {
-  awk -v bytes="$1" 'BEGIN {
+  awk -v bytes="${1:-0}" 'BEGIN {
     split("KiB MiB GiB TiB PiB", units, " ")
     if (bytes < 1024) { printf "%d B", bytes; exit }
     value = bytes
     for (i = 1; i <= 5 && value >= 1024; i++) value /= 1024
-    if (value >= 10) printf "%.0f %s", value, units[i - 1]
+    if (value >= 100) printf "%.0f %s", value, units[i - 1]
+    else if (value >= 10) printf "%.1f %s", value, units[i - 1]
     else printf "%.1f %s", value, units[i - 1]
   }'
 }
 
-# visible length: strip ANSI, count characters (not bytes)
-vlen() {
-  local s
-  s=$(sed -E $'s/\x1b\\[[0-9;]*m//g' <<<"$1")
-  LC_ALL=C.UTF-8 bash -c 'echo ${#1}' _ "$s"
+# Pure-bash visible length (strips OSC tooltips & ANSI SGR escapes, counts UTF-8 chars).
+# Writes result to VLEN to avoid subshell overhead inside tight render loops.
+VLEN=0
+vlen_set() {
+  local LC_ALL=C.UTF-8 s=$1
+  s=${s//$'\033']*([^$'\007'])$'\007'/}
+  s=${s//$'\033'\[*([0-9;])m/}
+  VLEN=${#s}
 }
 
-# pair LEFT RIGHT: left padded to LEFT_COL visible chars
-pair() {
-  local l=$1 r=$2 pad
-  [ -z "$r" ] && { printf '%s\n' "$l"; return; }
-  [ -z "$l" ] && { printf '%*s%s\n' "$LEFT_COL" '' "$r"; return; }
-  pad=$(( LEFT_COL - $(vlen "$l") ))
-  [ "$pad" -lt 1 ] && pad=1
-  printf '%s%*s%s\n' "$l" "$pad" '' "$r"
+# Encode tooltip text for OSC 777;tclock-tip;... so it contains no raw ESC/BEL/NL.
+tip_encode() {
+  local s=$1
+  s=${s//$'\007'/}
+  s=${s//\\/\\\\}
+  s=${s//$'\033'/\\e}
+  s=${s//$'\t'/\\t}
+  s=${s//$'\n'/\\n}
+  printf '%s' "$s"
 }
 
-# mounted btrfs filesystems, one line per backing device: "mount:label:esc".
-# A device can be mounted at several subvol paths but has at most one scrub
-# timer, keyed to one of those paths — prefer the mount that actually has an
-# armed btrfs-scrub@ timer, falling back to the first mount seen.
+# Wrap a rendered HUD chip in an OSC 777 hover tooltip when tclock supports it.
+tip_wrap() {
+  local title=$1 body=$2 text=$3
+  if [ "$TOOLTIPS_ENABLED" != 1 ] || [ -z "$body" ]; then
+    printf '%s' "$text"
+    return
+  fi
+  local enc_t enc_b
+  enc_t=$(tip_encode "$title")
+  enc_b=$(tip_encode "$body")
+  printf '\033]777;tclock-tip;%s\\t%s\007%s\033]777;tclock-tip;\007' "$enc_t" "$enc_b" "$text"
+}
+
+# Repeat a string N times into REP_OUT (no subshell, UTF-8 safe).
+REP_OUT=""
+repeat_str() {
+  local ch=$1 n=$2 out="" i
+  [ "$n" -le 0 ] && { REP_OUT=""; return; }
+  for (( i = 0; i < n; i++ )); do out+=$ch; done
+  REP_OUT=$out
+}
+
+# Truncate an ANSI-styled string to at most max_w visible chars into TRUNC_OUT,
+# preserving SGR sequences and appending reset if truncated.
+TRUNC_OUT=""
+vtrunc_set() {
+  local LC_ALL=C.UTF-8 s=$1 max=$2
+  vlen_set "$s"
+  if [ "$VLEN" -le "$max" ]; then
+    TRUNC_OUT=$s
+    return
+  fi
+  if [ "$max" -le 1 ]; then
+    TRUNC_OUT=$ELLIP
+    return
+  fi
+  local limit=$(( max - 1 )) count=0 out="" i=0 len=${#s} c rest seq
+  while [ "$i" -lt "$len" ] && [ "$count" -lt "$limit" ]; do
+    c=${s:i:1}
+    if [ "$c" = $'\033' ] && [ "${s:i+1:1}" = "[" ]; then
+      rest=${s:i+2}
+      seq=${rest%%m*}
+      if [ "$seq" != "$rest" ]; then
+        out+=$'\033['"${seq}m"
+        i=$(( i + 2 + ${#seq} + 1 ))
+        continue
+      fi
+    elif [ "$c" = $'\033' ] && [ "${s:i+1:1}" = "]" ]; then
+      rest=${s:i+2}
+      seq=${rest%%$'\007'*}
+      if [ "$seq" != "$rest" ]; then
+        out+=$'\033]'"${seq}"$'\007'
+        i=$(( i + 2 + ${#seq} + 1 ))
+        continue
+      fi
+    fi
+    out+=$c
+    count=$(( count + 1 ))
+    i=$(( i + 1 ))
+  done
+  TRUNC_OUT="${out}${N}${D}${ELLIP}${N}"
+  if [ "$TOOLTIPS_ENABLED" = 1 ]; then
+    TRUNC_OUT+=$'\033]777;tclock-tip;\007'
+  fi
+}
+
+# Fit an ANSI-styled string into exact width W (truncate if over, pad spaces if
+# under). Result stored in FIT_OUT.
+FIT_OUT=""
+vfit_set() {
+  local s=$1 w=$2 pad
+  vtrunc_set "$s" "$w"
+  vlen_set "$TRUNC_OUT"
+  pad=$(( w - VLEN ))
+  if [ "$pad" -gt 0 ]; then
+    printf -v FIT_OUT '%s%*s' "$TRUNC_OUT" "$pad" ''
+  else
+    FIT_OUT=$TRUNC_OUT
+  fi
+}
+
+# Prefix an icon only when non-empty (so ascii mode stays clean).
+ic() {
+  local glyph=$1 color=${2:-$LBL}
+  [ -n "$glyph" ] && printf '%s%s%s ' "$color" "$glyph" "$N"
+}
+
+glyph_for() { case "$1" in 2) printf '%s' "$ER" ;; 1) printf '%s' "$WA" ;; *) printf '%s' "$OK" ;; esac; }
+
+# Pick semantic color for a percentage given warn/crit thresholds.
+pct_color() {
+  local pct=$1 warn=${2:-75} crit=${3:-90}
+  if ! is_uint "$pct"; then printf '%s' "$Y"
+  elif [ "$pct" -ge "$crit" ]; then printf '%s' "$R"
+  elif [ "$pct" -ge "$warn" ]; then printf '%s' "$Y"
+  else printf '%s' "$G"; fi
+}
+
+# Slim horizontal HUD meter (e.g. ━━━━──), stored in BAR_OUT.
+BAR_OUT=""
+bar_thin_set() {
+  local pct=$1 width=$2 warn=${3:-75} crit=${4:-90}
+  local filled empty c
+  if ! is_uint "$pct"; then
+    repeat_str "$THIN_EMPTY" "$width"
+    BAR_OUT="${TRK}${REP_OUT}${N}"
+    return
+  fi
+  [ "$pct" -gt 100 ] && pct=100
+  [ "$pct" -lt 0 ] && pct=0
+  filled=$(( (pct * width + 50) / 100 ))
+  [ "$pct" -gt 0 ] && [ "$filled" -eq 0 ] && filled=1
+  [ "$filled" -gt "$width" ] && filled=$width
+  empty=$(( width - filled ))
+  c=$(pct_color "$pct" "$warn" "$crit")
+  local f_str="" e_str=""
+  repeat_str "$THIN_FULL" "$filled"; f_str=$REP_OUT
+  repeat_str "$THIN_EMPTY" "$empty"; e_str=$REP_OUT
+  BAR_OUT="${c}${f_str}${TRK}${e_str}${N}"
+}
+
+# High-resolution btop-style block meter with half-block precision, in BAR_OUT.
+bar_meter_set() {
+  local pct=$1 width=$2 warn=${3:-75} crit=${4:-90}
+  local halves full half empty c f_str="" e_str=""
+  if ! is_uint "$pct"; then
+    repeat_str "$BAR_EMPTY" "$width"
+    BAR_OUT="${TRK}${REP_OUT}${N}"
+    return
+  fi
+  [ "$pct" -gt 100 ] && pct=100
+  [ "$pct" -lt 0 ] && pct=0
+  halves=$(( (pct * width * 2 + 50) / 100 ))
+  [ "$pct" -gt 0 ] && [ "$halves" -eq 0 ] && halves=1
+  [ "$halves" -gt $(( width * 2 )) ] && halves=$(( width * 2 ))
+  full=$(( halves / 2 ))
+  half=$(( halves % 2 ))
+  empty=$(( width - full - half ))
+  c=$(pct_color "$pct" "$warn" "$crit")
+  repeat_str "$BAR_FULL" "$full"; f_str=$REP_OUT
+  repeat_str "$BAR_EMPTY" "$empty"; e_str=$REP_OUT
+  if [ "$half" -eq 1 ]; then
+    BAR_OUT="${c}${f_str}${BAR_HALF}${TRK}${e_str}${N}"
+  else
+    BAR_OUT="${c}${f_str}${TRK}${e_str}${N}"
+  fi
+}
+
+# Dual-segment btop/htop RAM bar: active used (█) + cache/buffers (▓) + free (░).
+bar_mem_set() {
+  local used_pct=$1 cache_pct=$2 width=$3 warn=$4 crit=$5
+  local u_cells c_cells e_cells u_col u_str c_str e_str
+  if ! is_uint "$used_pct"; then
+    repeat_str "$BAR_EMPTY" "$width"
+    BAR_OUT="${TRK}${REP_OUT}${N}"
+    return
+  fi
+  [ "$used_pct" -gt 100 ] && used_pct=100
+  is_uint "$cache_pct" || cache_pct=0
+  [ "$(( used_pct + cache_pct ))" -gt 100 ] && cache_pct=$(( 100 - used_pct ))
+  u_cells=$(( (used_pct * width + 50) / 100 ))
+  [ "$used_pct" -gt 0 ] && [ "$u_cells" -eq 0 ] && u_cells=1
+  c_cells=$(( (cache_pct * width + 50) / 100 ))
+  [ "$cache_pct" -gt 0 ] && [ "$c_cells" -eq 0 ] && c_cells=1
+  if [ "$(( u_cells + c_cells ))" -gt "$width" ]; then
+    c_cells=$(( width - u_cells ))
+    [ "$c_cells" -lt 0 ] && { c_cells=0; u_cells=$width; }
+  fi
+  e_cells=$(( width - u_cells - c_cells ))
+  u_col=$(pct_color "$used_pct" "$warn" "$crit")
+  repeat_str "$BAR_FULL" "$u_cells"; u_str=$REP_OUT
+  repeat_str "$BAR_CACHE" "$c_cells"; c_str=$REP_OUT
+  repeat_str "$BAR_EMPTY" "$e_cells"; e_str=$REP_OUT
+  BAR_OUT="${u_col}${u_str}${ACC}${c_str}${TRK}${e_str}${N}"
+}
+
+# ---------- rounded card builder (for --details monitor UI) ----------
+# Cards are built into line arrays so pairs can be rendered side-by-side at
+# equal height with exact right-border alignment.
+CARD_LINES=()
+
+card_begin() {
+  local width=$1 icon=$2 title=$3 right_meta=${4-} border_col=${5:-$BRD}
+  local inner=$(( width - 2 ))
+  local head=""
+  if [ -n "$icon" ]; then
+    head="${B_H} ${LBL}${icon}${N} ${B}${title}${N} "
+  else
+    head="${B_H} ${B}${title}${N} "
+  fi
+  local tail=""
+  if [ -n "$right_meta" ]; then
+    tail=" ${right_meta} ${B_H}"
+  fi
+  vlen_set "$head"; local hlen=$VLEN
+  vlen_set "$tail"; local tlen=$VLEN
+  local fill=$(( inner - hlen - tlen ))
+  if [ "$fill" -lt 1 ]; then
+    tail=""
+    tlen=0
+    fill=$(( inner - hlen ))
+    [ "$fill" -lt 1 ] && fill=1
+  fi
+  repeat_str "$B_H" "$fill"
+  CARD_LINES=("${border_col}${B_TL}${head}${border_col}${REP_OUT}${tail}${border_col}${B_TR}${N}")
+}
+
+card_row() {
+  local width=$1 text=$2 border_col=${3:-$BRD}
+  local content_w=$(( width - 4 ))
+  [ "$content_w" -lt 1 ] && content_w=1
+  vfit_set "$text" "$content_w"
+  CARD_LINES+=("${border_col}${B_V}${N} ${FIT_OUT} ${border_col}${B_V}${N}")
+}
+
+# Wrap plain/lightly-styled text cleanly inside a card without cutting off words.
+# Keeps a prefix (e.g. bullet/label) on the first line and indents continuations.
+card_wrap_item() {
+  local width=$1 prefix=$2 body=$3 cont_indent=$4 border_col=${5:-$BRD}
+  local content_w=$(( width - 4 ))
+  vlen_set "$prefix"; local p_len=$VLEN
+  vlen_set "$cont_indent"; local ci_len=$VLEN
+  vlen_set "$body"; local b_len=$VLEN
+  if [ "$(( p_len + b_len ))" -le "$content_w" ]; then
+    card_row "$width" "${prefix}${body}" "$border_col"
+    return
+  fi
+  # Strip ANSI only for wrapping break points if needed; keep ANSI when short
+  local plain_body first=1 cur="" word avail wlen
+  plain_body=${body//$'\033'\[*([0-9;])m/}
+  avail=$(( content_w - p_len ))
+  [ "$avail" -lt 12 ] && avail=12
+  for word in $plain_body; do
+    wlen=${#word}
+    if [ -z "$cur" ]; then
+      cur=$word
+    elif [ "$(( ${#cur} + 1 + wlen ))" -le "$avail" ]; then
+      cur="$cur $word"
+    else
+      if [ "$first" -eq 1 ]; then
+        card_row "$width" "${prefix}${cur}" "$border_col"
+        first=0
+        avail=$(( content_w - ci_len ))
+        [ "$avail" -lt 12 ] && avail=12
+      else
+        card_row "$width" "${cont_indent}${cur}" "$border_col"
+      fi
+      cur=$word
+    fi
+  done
+  if [ -n "$cur" ]; then
+    if [ "$first" -eq 1 ]; then
+      card_row "$width" "${prefix}${cur}" "$border_col"
+    else
+      card_row "$width" "${cont_indent}${cur}" "$border_col"
+    fi
+  fi
+}
+
+card_end() {
+  local width=$1 border_col=${2:-$BRD}
+  local inner=$(( width - 2 ))
+  repeat_str "$B_H" "$inner"
+  CARD_LINES+=("${border_col}${B_BL}${REP_OUT}${B_BR}${N}")
+}
+
+emit_card() {
+  local margin=$1 line
+  for line in "${CARD_LINES[@]}"; do
+    printf '%s%s\n' "$margin" "$line"
+  done
+}
+
+# Print two card arrays side-by-side, padding the shorter one with empty framed
+# rows so their bottom borders sit flush like btop panels.
+emit_card_pair() {
+  local margin=$1 lw=$2 rw=$3 gutter=$4 border_l=$5 border_r=$6
+  local -n _L=$7
+  local -n _R=$8
+  local lh=${#_L[@]} rh=${#_R[@]}
+  local l_empty r_empty i
+  printf -v l_empty '%s%s%s%*s%s%s%s' "$border_l" "$B_V" "$N" "$(( lw - 2 ))" '' "$border_l" "$B_V" "$N"
+  printf -v r_empty '%s%s%s%*s%s%s%s' "$border_r" "$B_V" "$N" "$(( rw - 2 ))" '' "$border_r" "$B_V" "$N"
+  while [ "${#_L[@]}" -lt "$rh" ]; do
+    local bot=${_L[-1]}
+    _L[-1]=$l_empty
+    _L+=("$bot")
+  done
+  while [ "${#_R[@]}" -lt "${#_L[@]}" ]; do
+    local bot=${_R[-1]}
+    _R[-1]=$r_empty
+    _R+=("$bot")
+  done
+  for (( i = 0; i < ${#_L[@]}; i++ )); do
+    printf '%s%s%s%s\n' "$margin" "${_L[$i]}" "$gutter" "${_R[$i]}"
+  done
+}
+
+# ---------- data probes (shared between HUD and --details) ----------
+
+# mounted btrfs filesystems, one line per backing device: "mount:label:esc:stats_mnt".
 btrfs_filesystems() {
   local src tgt dev label esc next
   local -A first_mnt timer_mnt stats_mnt
@@ -349,16 +830,13 @@ btrfs_filesystems() {
     fi
     if [ -z "${timer_mnt[$dev]:-}" ]; then
       esc=$(systemd-escape -p "$tgt" 2>/dev/null) || continue
-      next=$(systemctl show "btrfs-scrub@$esc.timer" -p NextElapseUSecRealtime --value 2>/dev/null)
+      next=$(probe 5 systemctl show "btrfs-scrub@$esc.timer" -p NextElapseUSecRealtime --value 2>/dev/null)
       [ -n "$next" ] && [ "$next" != "n/a" ] && timer_mnt[$dev]=$tgt
     fi
-    # device stats work from ANY mountpoint of the filesystem, but only if the
-    # mountpoint itself is accessible (e.g. /var/lib/docker is root-only while
-    # a sibling subvol mount of the same device is world-readable)
-    if [ -z "${stats_mnt[$dev]:-}" ] && btrfs device stats "$tgt" >/dev/null 2>&1; then
+    if [ -z "${stats_mnt[$dev]:-}" ] && probe 5 btrfs device stats "$tgt" >/dev/null 2>&1; then
       stats_mnt[$dev]=$tgt
     fi
-  done < <(findmnt -rn -t btrfs -o TARGET,SOURCE 2>/dev/null)
+  done < <(probe 5 findmnt -rn -t btrfs -o TARGET,SOURCE 2>/dev/null)
   for dev in ${order[@]+"${order[@]}"}; do
     tgt=${timer_mnt[$dev]:-${first_mnt[$dev]}}
     label=$(basename "$tgt"); [ "$tgt" = "/" ] && label=root
@@ -367,60 +845,50 @@ btrfs_filesystems() {
   done
 }
 
-# ---------- left column: systemd user timer status ----------
-# Timer next/last come from `list-timers -o json` (usec epochs) because the
-# NextElapseUSecRealtime property is n/a for monotonic (OnUnitActiveSec-style)
-# timers; falls back to unit properties on systems without JSON output / jq.
-# timer_line LABEL UNIT STALE_HOURS|auto [NAME]
-timer_line() {
+# Scheduled systemd user timer probe.
+collect_timer() {
   local label=$1 unit=$2 stale_h=$3 name=${4-}
-  local result last_s=0 next_s=0 tj last_age age_str next_str glyph=$OK note="" rword="ok"
-  local disp=""; [ -n "$name" ] && disp="$name "
-  result=$(systemctl --user show "$unit.service" -p Result --value 2>/dev/null)
+  local result last_s=0 next_s=0 tj last_age age_str next_str glyph=$OK sev=0
+  local status_str="${G}ok${N}" note_plain="" short_str=""
+  result=$(probe 5 systemctl --user show "$unit.service" -p Result --value 2>/dev/null)
   if command -v jq >/dev/null 2>&1; then
-    tj=$(systemctl --user list-timers --all "$unit.timer" -o json 2>/dev/null)
+    tj=$(probe 5 systemctl --user list-timers --all "$unit.timer" -o json 2>/dev/null)
     if [ -n "$tj" ] && [ "$tj" != "[]" ]; then
       next_s=$(( $(jq -r '.[0].next // 0' <<<"$tj") / 1000000 ))
       last_s=$(( $(jq -r '.[0].last // 0' <<<"$tj") / 1000000 ))
     fi
   fi
   if [ "$next_s" -eq 0 ] && [ "$last_s" -eq 0 ]; then
-    # fallback: realtime properties (systems without list-timers JSON / jq)
     local last_us next_us
-    last_us=$(systemctl --user show "$unit.timer" -p LastTriggerUSec --value 2>/dev/null)
-    next_us=$(systemctl --user show "$unit.timer" -p NextElapseUSecRealtime --value 2>/dev/null)
+    last_us=$(probe 5 systemctl --user show "$unit.timer" -p LastTriggerUSec --value 2>/dev/null)
+    next_us=$(probe 5 systemctl --user show "$unit.timer" -p NextElapseUSecRealtime --value 2>/dev/null)
     [ -n "$next_us" ] && [ "$next_us" != "n/a" ] && next_s=$(date -d "$next_us" +%s 2>/dev/null || echo 0)
     [ -n "$last_us" ] && [ "$last_us" != "n/a" ] && last_s=$(date -d "$last_us" +%s 2>/dev/null || echo 0)
   fi
-  # timer armed but never fired (fresh enable / manual runs only): the
-  # service's own last completion is the honest "last ran" value
   if [ "$last_s" -eq 0 ]; then
     local exit_us
-    exit_us=$(systemctl --user show "$unit.service" -p ExecMainExitTimestamp --value 2>/dev/null)
+    exit_us=$(probe 5 systemctl --user show "$unit.service" -p ExecMainExitTimestamp --value 2>/dev/null)
     [ -n "$exit_us" ] && [ "$exit_us" != "n/a" ] && last_s=$(date -d "$exit_us" +%s 2>/dev/null || echo 0)
   fi
   if [ "$next_s" -eq 0 ] && [ "$last_s" -eq 0 ]; then
     flag 2 "$label" "$unit.timer is not scheduled — enable the timer or check that the unit exists"
-    TIMER_INFO+=("$label$SEP$unit$SEP${R}not scheduled${N}$SEP—$SEP—$SEP$SEP$ER")
-    printf '%s %s%-8s%s %s timer not scheduled\n' "$ER" "$LBL" "$label" "$N" "$unit"; return
+    TIMER_INFO+=("$label$SEP$unit$SEP${R}not scheduled${N}$SEP—$SEP—$SEP$SEP$ER${SEP}2${SEP}${R}unscheduled${N}")
+    return
   fi
   if [ "$last_s" -eq 0 ]; then
     next_str=$(date -d "@$next_s" +'%b %-d' 2>/dev/null || echo '?')
-    TIMER_INFO+=("$label$SEP$unit${SEP}armed, never fired$SEP—$SEP$next_str$SEP$SEP$OK")
-    printf '%s %s%-8s%s %sarmed %s· next %s%s\n' "$OK" "$LBL" "$label" "$N" "${disp:-$unit }" \
-      "$D" "$next_str" "$N"
+    TIMER_INFO+=("$label$SEP$unit${SEP}armed, never fired$SEP—$SEP$next_str$SEP$SEP$OK${SEP}0${SEP}${D}armed${N}")
     return
   fi
   last_age=$(( (now_s - last_s) / 3600 ))
   if [ "$last_age" -ge 48 ]; then age_str="$(( last_age / 24 ))d"; else age_str="${last_age}h"; fi
   if [ "$next_s" -eq 0 ]; then
-    next_str="…"   # e.g. monotonic timer whose service is running right now
+    next_str="$ELLIP"
   elif [ $(( next_s - now_s )) -lt 86400 ]; then
     next_str=$(date -d "@$next_s" +%H:%M)
   else
     next_str=$(date -d "@$next_s" +'%b %-d' 2>/dev/null || echo "?")
   fi
-  # auto staleness: the timer's own period (next - last) + 50% margin
   if [ "$stale_h" = auto ]; then
     local period_h
     if [ "$next_s" -gt 0 ] && [ "$last_s" -gt 0 ] && [ "$next_s" -gt "$last_s" ]; then
@@ -431,29 +899,103 @@ timer_line() {
       stale_h=48
     fi
   fi
-  local status_str="${G}ok${N}" note_plain=""
   if [ "$result" != "success" ]; then
-    glyph=$ER; rword="${R}FAILED${N}"; note=" ${R}($result)${N}"
+    glyph=$ER; sev=2
     status_str="${R}FAILED${N} ${D}($result)${N}"
+    short_str="${R}fail${N}"
     flag 2 "$label" "last run of $unit.service failed ${D}(result: $result, $age_str ago)${N}"
   elif [ "$last_age" -gt "$stale_h" ]; then
-    glyph=$WA; note=" ${Y}stale${N}"
+    glyph=$WA; sev=1
     status_str="${Y}stale${N}"; note_plain="allowed ${stale_h}h between runs"
+    short_str="${Y}${age_str} stale${N}"
     flag 1 "$label" "last successful run of $unit was $age_str ago ${D}(stale after ${stale_h}h)${N}"
+  else
+    short_str="${G}${age_str}${N}"
   fi
-  TIMER_INFO+=("$label$SEP$unit$SEP$status_str$SEP$age_str ago$SEP$next_str$SEP$note_plain$SEP$glyph")
-  printf '%s %s%-8s%s %s%b %s%s %s· next %s%s\n' \
-    "$glyph" "$LBL" "$label" "$N" "$disp" "$rword" "$age_str" "$note" "$D" "$next_str" "$N"
+  TIMER_INFO+=("$label$SEP$unit$SEP$status_str$SEP$age_str ago$SEP$next_str$SEP$note_plain$SEP$glyph$SEP$sev$SEP$short_str")
 }
 
-# ---------- left column: timeshift snapshots via grub-btrfs.cfg ----------
-# grub-btrfsd rewrites the cfg on every snapshot event, so a fresh entry
-# proves both timeshift and grub-btrfsd in one check.
-snapshot_line() {
-  local newest count age_h glyph=$OK note="" cnote=""
+# Snapshots: supports Limine/Snapper (/boot/limine.conf) and Timeshift/GRUB
+# (/boot/grub/grub-btrfs.cfg). Explicit path flags pin the backend; otherwise
+# Limine is preferred when present with a //Snapshots section, falling back to
+# grub-btrfs.cfg.
+collect_snapshots() {
+  SNAP_ENABLED=1
+  if [ "$GRUB_BTRFS_SET" = 1 ]; then
+    collect_timeshift_snapshots
+  elif [ "$LIMINE_CONF_SET" = 1 ]; then
+    collect_limine_snapshots
+  elif [ -r "$LIMINE_CONF" ] && grep -qs '//Snapshots' "$LIMINE_CONF"; then
+    collect_limine_snapshots
+  elif [ -r "$GRUB_BTRFS_CFG" ]; then
+    collect_timeshift_snapshots
+  else
+    SNAP_BACKEND=auto
+    SNAP_SOURCE="$LIMINE_CONF / $GRUB_BTRFS_CFG"
+    SNAP_STATUS=missing-cfg; SNAP_SEV=1
+    flag 1 snapshot "no readable snapshot menu found at $LIMINE_CONF or $GRUB_BTRFS_CFG — snapshots cannot be verified"
+  fi
+}
+
+format_snap_age() {
+  local h=$1
+  if [ "$h" -ge 48 ]; then printf '%dd' "$(( h / 24 ))"; else printf '%dh' "$h"; fi
+}
+
+collect_limine_snapshots() {
+  SNAP_BACKEND=limine
+  SNAP_SOURCE=$LIMINE_CONF
+  local entries newest_line count snap_id snap_ts snap_s age_h
+  if [ ! -r "$LIMINE_CONF" ]; then
+    SNAP_STATUS=missing-cfg; SNAP_SEV=1
+    flag 1 snapshot "limine.conf is missing or unreadable at $LIMINE_CONF — snapper snapshots cannot be verified"
+    return
+  fi
+  entries=$(awk '
+    /\/\/Snapshots/ { in_snap = 1; next }
+    in_snap && /^\/[^\/]/ { in_snap = 0 }
+    in_snap && /^[[:space:]]*\/\/\/[0-9]+/ {
+      if (match($0, /[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}/)) {
+        ts = substr($0, RSTART, RLENGTH)
+        id = $0
+        sub(/^[[:space:]]*\/\/\//, "", id)
+        sub(/[^0-9].*/, "", id)
+        printf "%s\t%s\n", ts, id
+      }
+    }' "$LIMINE_CONF" 2>/dev/null | sort -u)
+  count=$(printf '%s\n' "$entries" | grep -c . || true)
+  newest_line=$(printf '%s\n' "$entries" | tail -n 1)
+  SNAP_COUNT=$count
+  if [ -z "$newest_line" ] || [ "$count" -eq 0 ]; then
+    SNAP_STATUS=none; SNAP_SEV=2
+    flag 2 snapshot "no snapper snapshots are listed in $LIMINE_CONF"
+    return
+  fi
+  IFS=$'\t' read -r snap_ts snap_id <<<"$newest_line"
+  SNAP_NEWEST="#${snap_id} ${snap_ts%:??}"
+  snap_s=$(date -d "$snap_ts" +%s 2>/dev/null)
+  [ -n "$snap_s" ] || snap_s=$now_s
+  age_h=$(( (now_s - snap_s) / 3600 ))
+  [ "$age_h" -lt 0 ] && age_h=0
+  SNAP_AGE_H=$age_h
+  SNAP_AGE_STR=$(format_snap_age "$age_h")
+  SNAP_STATUS=ok; SNAP_SEV=0
+  if [ "$SNAPSHOT_STALE_HOURS" -gt 0 ] && [ "$age_h" -gt "$SNAPSHOT_STALE_HOURS" ]; then
+    SNAP_STATUS=late; SNAP_SEV=1
+    flag 1 snapshot "newest snapper snapshot ${SNAP_NEWEST} is ${SNAP_AGE_STR} old ${D}(stale after ${SNAPSHOT_STALE_HOURS}h)${N}"
+  fi
+  if [ "$count" -gt "$SNAPSHOT_MAX" ]; then
+    [ "$SNAP_SEV" -lt 1 ] && SNAP_SEV=1
+    flag 1 snapshot "$count snapper snapshots are kept, above the $SNAPSHOT_MAX limit — check snapper cleanup"
+  fi
+}
+
+collect_timeshift_snapshots() {
+  SNAP_BACKEND=timeshift
+  SNAP_SOURCE=$GRUB_BTRFS_CFG
+  local newest count age_h
   if [ ! -r "$GRUB_BTRFS_CFG" ]; then
-    SNAP_STATUS=missing-cfg
-    printf '%s %s%-8s%s %s(no grub-btrfs.cfg at %s)%s\n' "$WA" "$LBL" "snapshot" "$N" "$D" "$GRUB_BTRFS_CFG" "$N"
+    SNAP_STATUS=missing-cfg; SNAP_SEV=1
     flag 1 snapshot "grub-btrfs.cfg is missing or unreadable at $GRUB_BTRFS_CFG — timeshift snapshots cannot be verified"
     return
   fi
@@ -462,37 +1004,33 @@ snapshot_line() {
   count=$(grep -oE 'timeshift-btrfs/snapshots/[0-9_-]+' "$GRUB_BTRFS_CFG" 2>/dev/null | sort -u | wc -l)
   SNAP_NEWEST=$newest; SNAP_COUNT=$count
   if [ -z "$newest" ]; then
-    SNAP_STATUS=none
+    SNAP_STATUS=none; SNAP_SEV=2
     flag 2 snapshot "no timeshift snapshots are listed in $GRUB_BTRFS_CFG"
-    printf '%s %s%-8s%s no snapshots in grub-btrfs.cfg\n' "$ER" "$LBL" "snapshot" "$N"; return
+    return
   fi
   local snap_date=${newest%%_*} snap_time=${newest#*_} snap_s
   snap_time=${snap_time//-/:}
   snap_s=$(date -d "$snap_date $snap_time" +%s 2>/dev/null)
   [ -n "$snap_s" ] || snap_s=$now_s
   age_h=$(( (now_s - snap_s) / 3600 ))
-  SNAP_AGE_H=$age_h; SNAP_STATUS=ok
+  [ "$age_h" -lt 0 ] && age_h=0
+  SNAP_AGE_H=$age_h
+  SNAP_AGE_STR=$(format_snap_age "$age_h")
+  SNAP_STATUS=ok; SNAP_SEV=0
   if [ "$age_h" -gt 24 ]; then
-    glyph=$ER; note=" ${R}STALE${N}"; SNAP_STATUS=stale
+    SNAP_STATUS=stale; SNAP_SEV=2
     flag 2 snapshot "newest timeshift snapshot is ${age_h}h old ${D}(expected within 24h)${N}"
   elif [ "$age_h" -gt 3 ]; then
-    glyph=$WA; note=" ${Y}late${N}"; SNAP_STATUS=late
+    SNAP_STATUS=late; SNAP_SEV=1
     flag 1 snapshot "newest timeshift snapshot is ${age_h}h old ${D}(expected within 3h)${N}"
   fi
   if [ "$count" -gt "$SNAPSHOT_MAX" ]; then
-    cnote=" ${Y}(pruning?)${N}"; [ "$glyph" = "$OK" ] && glyph=$WA
+    [ "$SNAP_SEV" -lt 1 ] && SNAP_SEV=1
     flag 1 snapshot "$count snapshots are kept, above the $SNAPSHOT_MAX limit — check timeshift pruning"
   fi
-  printf '%s %s%-8s%s timeshift %sh%s %s· %s kept%s%b\n' \
-    "$glyph" "$LBL" "snapshot" "$N" "$age_h" "$note" "$D" "$count" "$N" "$cnote"
 }
 
-# ---------- right column: core services (scope-correct, absence is not a fault) ----------
-# Three rules keep this from crying wolf, all borrowed from OmaDoctor:
-#   - each unit is asked at the scope systemd defines it in;
-#   - a unit that is not installed or is masked is omitted, never reported as
-#     broken (a laptop without bluetooth hardware is not a fault);
-#   - a unit whose state cannot be read is "unknown", never "ok".
+# Core services (scope-correct, absence is not a fault, unreadable is unknown).
 service_state() {
   local label=$1 scope=$2 unit=$3 props load active sev note status
   local -a ctl
@@ -503,67 +1041,51 @@ service_state() {
   active=$(awk -F= '$1=="ActiveState"{print $2; exit}' <<<"$props")
   case "$load" in
     loaded) ;;
-    not-found|masked) return ;;            # intentionally or simply not there
+    not-found|masked) return ;;
     "")
-      SERVICES_UNKNOWN=1
-      SERVICE_INFO+=("$label${SEP}1${SEP}${Y}unknown${N}$SEP$unit (state could not be read)")
+      SERVICES_UNKNOWN=1; SERVICES_WARN=$((SERVICES_WARN + 1)); SERVICES_TOTAL=$((SERVICES_TOTAL + 1))
+      SERVICE_INFO+=("$label${SEP}1${SEP}${Y}unknown${N}$SEP$unit (state could not be read)$SEP$scope$SEP$unit")
       return ;;
     *)
-      SERVICES_UNKNOWN=1
-      SERVICE_INFO+=("$label${SEP}1${SEP}${Y}unknown${N}$SEP$unit (load state: $load)")
+      SERVICES_UNKNOWN=1; SERVICES_WARN=$((SERVICES_WARN + 1)); SERVICES_TOTAL=$((SERVICES_TOTAL + 1))
+      SERVICE_INFO+=("$label${SEP}1${SEP}${Y}unknown${N}$SEP$unit (load state: $load)$SEP$scope$SEP$unit")
       return ;;
   esac
+  SERVICES_TOTAL=$((SERVICES_TOTAL + 1))
   case "$active" in
     active)
-      sev=0; status="${G}ok${N}"; note="$unit active" ;;
+      sev=0; status="${G}ok${N}"; note="$unit active"
+      SERVICES_ACTIVE=$((SERVICES_ACTIVE + 1)) ;;
     inactive)
-      sev=0; status="${D}off${N}"; note="$unit installed but inactive ${D}($scope)${N}" ;;
+      sev=0; status="${D}off${N}"; note="$unit installed but inactive ${D}($scope)${N}"
+      SERVICES_OFF=$((SERVICES_OFF + 1)) ;;
     activating|reloading|deactivating)
       sev=1; status="${Y}${active}${N}"; note="$unit is $active ${D}($scope)${N}"
+      SERVICES_WARN=$((SERVICES_WARN + 1))
       flag 1 services "$unit is $active ${D}($scope scope)${N}" ;;
     failed)
       sev=2; status="${R}failed${N}"; note="$unit failed ${D}($scope)${N}"
+      SERVICES_FAIL=$((SERVICES_FAIL + 1))
       flag 2 services "$unit is failed ${D}($scope scope)${N}" ;;
     *)
       sev=1; status="${Y}${active:-unknown}${N}"; note="$unit is '${active:-unknown}' ${D}($scope)${N}"
+      SERVICES_WARN=$((SERVICES_WARN + 1))
       flag 1 services "$unit is in state '${active:-unknown}' ${D}($scope scope)${N}" ;;
   esac
-  SERVICE_INFO+=("$label$SEP$sev$SEP$status$SEP$note")
+  SERVICE_INFO+=("$label$SEP$sev$SEP$status$SEP$note$SEP$scope$SEP$unit")
 }
 
-services_line() {
+collect_services() {
   [ "$SERVICES_ENABLED" = 1 ] || return 0
-  local spec label scope unit entry sev glyph=$OK out="" seen=0
+  local spec label scope unit
   for spec in ${SERVICES_SPEC[@]+"${SERVICES_SPEC[@]}"}; do
     IFS=: read -r label scope unit <<<"$spec"
     service_state "$label" "$scope" "$unit"
   done
-  for entry in ${SERVICE_INFO[@]+"${SERVICE_INFO[@]}"}; do
-    IFS=$SEP read -r label sev _ _ <<<"$entry"
-    seen=$((seen + 1))
-    [ "$sev" -eq 2 ] && glyph=$ER
-    [ "$sev" -eq 1 ] && [ "$glyph" != "$ER" ] && glyph=$WA
-  done
-  # Nothing installed is a host characteristic, not a fault: systemd answered
-  # not-found for every unit, so there is nothing unreadable to complain about.
-  if [ "$seen" -eq 0 ] && [ "$SERVICES_UNKNOWN" = 0 ]; then
-    printf '%s %s%-8s%s %s\n' "$OK" "$LBL" "services" "$N" \
-      "${D}none installed${N} ${D}(use --service or --no-services)${N}"
-    return 0
-  fi
   if [ "$SERVICES_UNKNOWN" = 1 ]; then
-    [ "$glyph" = "$OK" ] && glyph=$WA
     flag 1 services "service state could not be read for at least one unit ${D}(systemctl show returned no usable state)${N}"
   fi
-  for entry in ${SERVICE_INFO[@]+"${SERVICE_INFO[@]}"}; do
-    IFS=$SEP read -r label _ _ _ <<<"$entry"
-    IFS=$SEP read -r _ _ status _ <<<"$entry"
-    out="$out${out:+ ${D}·${N} }$label $status"
-  done
-  [ -n "$out" ] || out="${D}none installed${N}"
-  printf '%s %s%-8s%s %s\n' "$glyph" "$LBL" "services" "$N" "$out"
 }
-
 
 list_failed_units() {
   if [ "$1" = user ]; then
@@ -573,9 +1095,6 @@ list_failed_units() {
   fi
 }
 
-# Failed-unit state that cannot be read is "unknown", not "none". Without this,
-# a stalled or broken systemctl would make the row report a perfectly healthy
-# "0 failed units" — the most misleading answer this widget could give.
 failed_units_raw() {
   local scope=$1 out status
   if [ "$scope" = user ]; then
@@ -587,16 +1106,13 @@ failed_units_raw() {
   return "$status"
 }
 
-# A failed automount can be a retained boot-race result even though its paired
-# mount later recovered. Only soften it when the mount is currently mounted and
-# reports success; an unavailable mount remains a real failure.
 recovered_automount() {
   local scope=$1 unit=$2 mount_unit props active sub result
   local -a ctl
   case "$unit" in *.automount) ;; *) return 1 ;; esac
   mount_unit=${unit%.automount}.mount
   if [ "$scope" = user ]; then ctl=(systemctl --user); else ctl=(systemctl); fi
-  props=$("${ctl[@]}" show "$mount_unit" -p ActiveState -p SubState -p Result 2>/dev/null)
+  props=$(probe 5 "${ctl[@]}" show "$mount_unit" -p ActiveState -p SubState -p Result 2>/dev/null)
   active=$(awk -F= '$1=="ActiveState"{print $2; exit}' <<<"$props")
   sub=$(awk -F= '$1=="SubState"{print $2; exit}' <<<"$props")
   result=$(awk -F= '$1=="Result"{print $2; exit}' <<<"$props")
@@ -604,25 +1120,22 @@ recovered_automount() {
   printf '%s\t%s\t%s\t%s\n' "$mount_unit" "$active" "$sub" "$result"
 }
 
-jobs_line() {
+collect_jobs() {
   local timers failed_user=0 failed_sys=0 retained_user=0 retained_sys=0
-  local bad="" svc res glyph=$OK scope unit recovery failed_total retained_total fword
+  local bad="" svc res scope unit recovery failed_total retained_total
   local jobs_unknown=0 failed_out failed_status
   if ! timers=$(probe 5 systemctl --user list-timers --no-legend 2>/dev/null); then
     jobs_unknown=1
   fi
-  timers=$(printf '%s\n' "$timers" | grep -c .)
+  JOBS_TIMERS=$(printf '%s\n' "$timers" | grep -c .)
   for scope in user system; do
     failed_out=$(failed_units_raw "$scope"); failed_status=$?
     [ "$failed_status" -eq 0 ] || jobs_unknown=1
     while read -r unit; do
       [ -n "$unit" ] || continue
       if recovery=$(recovered_automount "$scope" "$unit"); then
-        if [ "$scope" = user ]; then
-          retained_user=$((retained_user + 1))
-        else
-          retained_sys=$((retained_sys + 1))
-        fi
+        if [ "$scope" = user ]; then retained_user=$((retained_user + 1))
+        else retained_sys=$((retained_sys + 1)); fi
       elif [ "$scope" = user ]; then
         failed_user=$((failed_user + 1))
       else
@@ -635,44 +1148,1380 @@ jobs_line() {
     res=$(probe 5 systemctl --user show "$svc" -p Result --value 2>/dev/null)
     [ "$res" = "success" ] || [ -z "$res" ] || bad="$bad ${svc%.service}"
   done < <(probe 5 systemctl --user list-timers --no-legend 2>/dev/null | awk '{print $NF}')
+
+  JOBS_FAILED_U=$failed_user; JOBS_FAILED_S=$failed_sys
+  JOBS_RETAINED_U=$retained_user; JOBS_RETAINED_S=$retained_sys
+  JOBS_BAD=$bad; JOBS_UNKNOWN=$jobs_unknown
   failed_total=$((failed_user + failed_sys))
   retained_total=$((retained_user + retained_sys))
+  JOBS_SEV=0
   if [ "$failed_total" -gt 0 ]; then
-    glyph=$ER
+    JOBS_SEV=2
     flag 2 jobs "$failed_total failed systemd unit(s) ${D}($failed_user user, $failed_sys system)${N}"
-    fword="${R}$failed_total failed${N} (${failed_user}u/${failed_sys}s)"
-    [ "$retained_total" -gt 0 ] \
-      && fword="$fword ${D}·${N} ${Y}$retained_total retained${N} (${retained_user}u/${retained_sys}s)"
-  elif [ "$retained_total" -gt 0 ]; then
-    glyph=$WA
-    fword="${Y}$retained_total retained${N} (${retained_user}u/${retained_sys}s)"
-  else
-    fword="0 failed units"
   fi
-  [ "$retained_total" -gt 0 ] && flag 1 jobs \
-    "$retained_total automount unit(s) still show an old failure although the mount recovered ${D}($retained_user user, $retained_sys system)${N}"
+  if [ "$retained_total" -gt 0 ]; then
+    [ "$JOBS_SEV" -lt 1 ] && JOBS_SEV=1
+    flag 1 jobs "$retained_total automount unit(s) still show an old failure although the mount recovered ${D}($retained_user user, $retained_sys system)${N}"
+  fi
   if [ -n "$bad" ]; then
-    [ "$glyph" = "$OK" ] && glyph=$WA
+    [ "$JOBS_SEV" -lt 1 ] && JOBS_SEV=1
     flag 1 jobs "timer job(s) whose last run did not succeed:${bad}"
   fi
   if [ "$jobs_unknown" = 1 ]; then
-    [ "$glyph" = "$OK" ] && glyph=$WA
-    fword="$fword ${D}·${N} ${Y}unknown${N}"
+    [ "$JOBS_SEV" -lt 1 ] && JOBS_SEV=1
     flag 1 jobs "failed-unit state could not be read ${D}(systemctl --failed timed out or failed; counts below are partial)${N}"
   fi
-  printf '%s %s%-8s%s %s timers %s·%s %b%s\n' \
-    "$glyph" "$LBL" "jobs" "$N" "$timers" "$D" "$N" "$fword" \
-    "$([ -n "$bad" ] && printf ' %s· fail:%s%s' "$Y" "$bad" "$N")"
 }
 
-# ---------- popup details: failed units and timer jobs ----------
+storage_records() {
+  local dev size used avail pct mnt seen="" skip ex
+  while read -r dev size used avail pct mnt; do
+    case "$dev" in /dev/*) ;; *) continue ;; esac
+    skip=0
+    for ex in ${EXCLUDE_MOUNTS[@]+"${EXCLUDE_MOUNTS[@]}"}; do
+      case "$mnt" in "$ex"*) skip=1; break ;; esac
+    done
+    [ "$skip" = 1 ] && continue
+    case " $seen " in *" $dev "*) continue ;; esac
+    seen="$seen $dev"
+    pct=${pct%\%}
+    is_uint "$pct" || continue
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$dev" "$size" "$used" "$avail" "$pct" "$mnt"
+  done < <(probe 5 df -B1 --output=source,size,used,avail,pcent,target 2>/dev/null | tail -n +2)
+}
+
+collect_storage() {
+  local dev size used avail pct mnt name lvl
+  while IFS=$'\t' read -r dev size used avail pct mnt; do
+    name=$(basename "$mnt"); [ "$mnt" = "/" ] && name=root
+    if   [ "$pct" -ge "$DISK_CRIT" ]; then lvl=2; STORAGE_OVER_COUNT=$((STORAGE_OVER_COUNT + 1))
+    elif [ "$pct" -ge "$DISK_WARN" ]; then lvl=1; STORAGE_OVER_COUNT=$((STORAGE_OVER_COUNT + 1))
+    else lvl=0; fi
+    [ "$lvl" -gt 0 ] && flag "$lvl" storage \
+      "$mnt is ${pct}% full ${D}($(human_bytes "$avail") free of $(human_bytes "$size"); thresholds ${DISK_WARN}% / ${DISK_CRIT}%)${N}"
+    if [ "$lvl" -gt "$STORAGE_WORST_LVL" ] || { [ "$lvl" -eq "$STORAGE_WORST_LVL" ] && [ "$pct" -ge "$STORAGE_WORST_PCT" ]; }; then
+      STORAGE_WORST_LVL=$lvl
+      STORAGE_WORST_PCT=$pct
+      STORAGE_WORST_NAME=$name
+    fi
+    STORAGE_INFO+=("$dev$SEP$size$SEP$used$SEP$avail$SEP$pct$SEP$mnt$SEP$name$SEP$lvl")
+  done < <(storage_records)
+}
+
+updates_probe() {
+  [ "$UPDATES_ENABLED" = 1 ] || return 0
+  local available status count
+  if ! command -v checkupdates >/dev/null 2>&1; then
+    UPDATES_STATE=unknown; return 0
+  fi
+  available=$(probe 20 checkupdates 2>/dev/null); status=$?
+  count=$(awk 'NF >= 4 && $3 == "->" {print}' <<<"$available" | grep -c .)
+  case "$status" in
+    0) [ "$count" -gt 0 ] && UPDATES_STATE=$count || UPDATES_STATE=unknown ;;
+    2) UPDATES_STATE=0 ;;
+    *) UPDATES_STATE=unknown ;;
+  esac
+}
+
+# Brief 100ms /proc/stat delta for live CPU% in --details only (zero delay in HUD).
+sample_cpu_stats() {
+  [ -r /proc/stat ] || return 0
+  local l1 l2
+  read -r l1 </proc/stat 2>/dev/null || return 0
+  sleep 0.1
+  read -r l2 </proc/stat 2>/dev/null || return 0
+  local parsed
+  parsed=$(awk -v a="$l1" -v b="$l2" 'BEGIN {
+    split(a, x); split(b, y)
+    if (x[1] != "cpu" || y[1] != "cpu") exit
+    u = y[2] - x[2] + y[3] - x[3]
+    s = y[4] - x[4] + y[7] - x[7] + y[8] - x[8]
+    id = y[5] - x[5]
+    io = y[6] - x[6]
+    st = y[9] - x[9]
+    tot = u + s + id + io + st
+    if (tot <= 0) exit
+    busy = (tot - id - io) * 100 / tot
+    printf "%d\t%d\t%d\t%d", busy + 0.5, u * 100 / tot + 0.5, s * 100 / tot + 0.5, io * 100 / tot + 0.5
+  }')
+  [ -n "$parsed" ] && IFS=$'\t' read -r SYS_CPU_PCT SYS_CPU_USR SYS_CPU_SYS SYS_CPU_IO <<<"$parsed"
+}
+
+sample_cpu_temp() {
+  local hw name f raw
+  for hw in /sys/class/hwmon/hwmon*; do
+    [ -r "$hw/name" ] || continue
+    read -r name <"$hw/name" 2>/dev/null || continue
+    case "$name" in
+      coretemp|k10temp|zenpower|cpu_thermal|thinkpad|dell_smm)
+        for f in "$hw"/temp*_input; do
+          [ -r "$f" ] || continue
+          read -r raw <"$f" 2>/dev/null || continue
+          if is_uint "$raw" && [ "$raw" -gt 1000 ]; then
+            SYS_TEMP="$(( raw / 1000 ))°C"
+            return 0
+          fi
+        done ;;
+    esac
+  done
+  if [ -r /sys/class/thermal/thermal_zone0/temp ]; then
+    read -r raw </sys/class/thermal/thermal_zone0/temp 2>/dev/null || true
+    if is_uint "$raw" && [ "$raw" -gt 1000 ]; then
+      SYS_TEMP="$(( raw / 1000 ))°C"
+    fi
+  fi
+}
+
+# Read-only, unprivileged power/tuning/sleep settings (best-effort; every field
+# degrades cleanly when unavailable on VMs, containers, or minimal hosts).
+sample_power_quick() {
+  local p
+  [ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ] \
+    && read -r SET_CPU_GOV </sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
+  [ -r /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference ] \
+    && read -r SET_CPU_EPP </sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || true
+  [ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver ] \
+    && read -r SET_CPU_DRV </sys/devices/system/cpu/cpu0/cpufreq/scaling_driver 2>/dev/null || true
+  if [ -r /sys/devices/system/cpu/cpufreq/boost ]; then
+    read -r p </sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
+    [ "$p" = 1 ] && SET_CPU_BOOST="on"
+    [ "$p" = 0 ] && SET_CPU_BOOST="off"
+  elif [ -r /sys/devices/system/cpu/intel_pstate/no_turbo ]; then
+    read -r p </sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null || true
+    [ "$p" = 0 ] && SET_CPU_BOOST="on"
+    [ "$p" = 1 ] && SET_CPU_BOOST="off"
+  fi
+  if command -v powerprofilesctl >/dev/null 2>&1; then
+    SET_POWER_PROFILE=$(probe 2 powerprofilesctl get 2>/dev/null | tr -d '\r\n' || true)
+  fi
+}
+
+sample_system_settings() {
+  sample_power_quick
+
+  # Sleep mode (/sys/power/mem_sleep marks active mode in [brackets])
+  if [ -r /sys/power/mem_sleep ]; then
+    local ms active other="" tok
+    read -r ms </sys/power/mem_sleep 2>/dev/null || true
+    for tok in $ms; do
+      case "$tok" in
+        \[*\]) active=${tok#\[}; active=${active%\]} ;;
+        *) other+="${other:+, }$tok" ;;
+      esac
+    done
+    if [ -n "${active-}" ]; then
+      SET_SLEEP_MODE="$active"
+      [ -n "$other" ] && SET_SLEEP_MODE+=" (alt: $other)"
+    fi
+  fi
+
+  # Idle daemon (hypridle / swayidle) + optional hypridle timeout summary
+  local idle_daemon=""
+  if command -v hypridle >/dev/null 2>&1 || [ -r "${HOME:-}/.config/hypr/hypridle.conf" ]; then
+    if probe 2 systemctl --user is-active --quiet hypridle 2>/dev/null || pgrep -x hypridle >/dev/null 2>&1; then
+      idle_daemon="hypridle active"
+    else
+      idle_daemon="hypridle off"
+    fi
+  elif command -v swayidle >/dev/null 2>&1; then
+    if pgrep -x swayidle >/dev/null 2>&1; then idle_daemon="swayidle active"; else idle_daemon="swayidle off"; fi
+  fi
+  SET_IDLE_STATE=$idle_daemon
+
+  # Active sleep/idle blockers from systemd-inhibit
+  if command -v systemd-inhibit >/dev/null 2>&1; then
+    local blk_count blk_names
+    blk_names=$(probe 2 systemd-inhibit --list --no-legend 2>/dev/null \
+      | awk '$NF == "block" && ($0 ~ /sleep|idle/) {print $1}' | sort -u | paste -sd, - || true)
+    blk_count=$(probe 2 systemd-inhibit --list --no-legend 2>/dev/null \
+      | awk '$NF == "block" && ($0 ~ /sleep|idle/) {c++} END {print c+0}' || echo 0)
+    if [ "${blk_count:-0}" -gt 0 ]; then
+      SET_INHIBIT_BLOCKS="${blk_count} block (${blk_names})"
+    else
+      SET_INHIBIT_BLOCKS="0 blockers"
+    fi
+  fi
+
+  # Logind & sleep.conf explicit overrides
+  local pol="" f line key val
+  for f in /etc/systemd/logind.conf /etc/systemd/logind.conf.d/*.conf /etc/systemd/sleep.conf /etc/systemd/sleep.conf.d/*.conf; do
+    [ -r "$f" ] || continue
+    while IFS= read -r line; do
+      case "$line" in
+        HandleLidSwitch*=*|IdleAction*=*|AllowSuspend*=*|AllowHibernation*=*|SuspendState*=*)
+          key=${line%%=*}; val=${line#*=}
+          key=${key#Handle}
+          key=${key/LidSwitchExternalPower/LidExt}
+          key=${key/LidSwitchDocked/LidDocked}
+          key=${key/LidSwitch/Lid}
+          pol+="${pol:+ · }${key}=${val}" ;;
+      esac
+    done <"$f"
+  done
+  SET_LOGIND_POLICY=${pol:-systemd defaults}
+
+  # Kernel memory & I/O tuning
+  [ -r /proc/sys/vm/swappiness ] && read -r SET_SWAPPINESS </proc/sys/vm/swappiness 2>/dev/null || true
+  if ls /dev/zram* >/dev/null 2>&1; then SET_ZRAM="active"; else SET_ZRAM="off"; fi
+  local qf qraw qtok
+  for qf in /sys/block/nvme*/queue/scheduler /sys/block/sd*/queue/scheduler /sys/block/vd*/queue/scheduler; do
+    [ -r "$qf" ] || continue
+    read -r qraw <"$qf" 2>/dev/null || continue
+    for qtok in $qraw; do
+      case "$qtok" in \[*\]) SET_IO_SCHED=${qtok#\[}; SET_IO_SCHED=${SET_IO_SCHED%\]}; break ;; esac
+    done
+    [ -n "$SET_IO_SCHED" ] && break
+  done
+
+  # Optional NVIDIA GPU telemetry (skip cleanly when nvidia-smi is absent)
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    local graw gname gtemp gdraw glim gpst
+    graw=$(probe 2 nvidia-smi --query-gpu=name,temperature.gpu,power.draw,power.limit,pstate \
+      --format=csv,noheader,nounits 2>/dev/null | head -n 1 || true)
+    if [ -n "$graw" ]; then
+      IFS=',' read -r gname gtemp gdraw glim gpst <<<"$graw"
+      gname=${gname#NVIDIA GeForce }; gname=${gname#NVIDIA }; gname=${gname#"${gname%%[![:space:]]*}"}
+      gtemp=${gtemp// /}; gdraw=${gdraw// /}; glim=${glim// /}; gpst=${gpst// /}
+      gtemp=${gtemp%%.*}; gdraw=${gdraw%%.*}; glim=${glim%%.*}
+      [ -n "$gname" ] && SET_GPU="${gname} · ${gtemp}°C · ${gdraw}W/${glim}W (${gpst})"
+    fi
+  fi
+}
+
+collect_system() {
+  local z=0 benign=0 zpid zppid zcomm pcomm bz match kind stray=""
+  local load1='?' load5='?' load15='?' tasks='' cores memvals memp swapp
+  while read -r zpid zppid zcomm; do
+    match=0
+    for bz in ${BENIGN_ZOMBIES[@]+"${BENIGN_ZOMBIES[@]}"}; do
+      [ "$zcomm" = "$bz" ] && { match=1; break; }
+    done
+    if [ "$match" = 0 ] && grep -q ':/system.slice/docker-' "/proc/$zpid/cgroup" 2>/dev/null; then
+      match=1
+    fi
+    if [ "$match" = 1 ]; then benign=$((benign + 1)); kind=benign
+    else z=$((z + 1)); kind=stray; stray="$stray${stray:+, }$zcomm ${D}(pid $zpid)${N}"; fi
+    pcomm=$(probe 5 ps -o comm= -p "$zppid" 2>/dev/null || true)
+    ZOMBIES+=("$zpid"$'\t'"$zcomm"$'\t'"$zppid"$'\t'"${pcomm:-?}"$'\t'"$kind")
+  done < <(probe 5 ps -eo pid=,ppid=,stat=,comm= 2>/dev/null | awk '$3 ~ /^Z/ {print $1, $2, $4}')
+  ZOMBIE_STRAY=$z; ZOMBIE_BENIGN=$benign
+
+  if [ -r /proc/loadavg ]; then
+    read -r load1 load5 load15 tasks _ </proc/loadavg 2>/dev/null || true
+  fi
+  cores=$(probe 5 nproc 2>/dev/null || echo '?')
+  SYS_LOAD=${load1:-?}; SYS_LOAD5=${load5:-?}; SYS_LOAD15=${load15:-?}; SYS_TASKS=${tasks:-}
+  SYS_CORES=$cores
+
+  memvals=$(awk '
+    /^MemTotal:/     { t=$2 }
+    /^MemAvailable:/ { a=$2 }
+    /^Buffers:/      { b=$2 }
+    /^Cached:/       { c=$2 }
+    /^SReclaimable:/ { r=$2 }
+    /^SwapTotal:/    { st=$2 }
+    /^SwapFree:/     { sf=$2 }
+    END {
+      mp = ""; sp = ""; cp = 0
+      tb = 0; ub = 0; ab = 0; cb = 0; stb = 0; sub_b = 0
+      if (t > 0 && a != "") {
+        mp = sprintf("%d", (t - a) * 100 / t)
+        tb = t * 1024; ub = (t - a) * 1024; ab = a * 1024
+        cache_k = b + c + r
+        if (cache_k > a) cache_k = a
+        cb = cache_k * 1024
+        cp = sprintf("%d", cache_k * 100 / t)
+      }
+      if (st > 0 && sf != "") {
+        sp = sprintf("%d", (st - sf) * 100 / st)
+        stb = st * 1024; sub_b = (st - sf) * 1024
+      }
+      printf "%s\x1f%s\x1f%.0f\x1f%.0f\x1f%.0f\x1f%.0f\x1f%d\x1f%.0f\x1f%.0f", mp, sp, tb, ub, ab, cb, cp, stb, sub_b
+    }' "$MEMINFO" 2>/dev/null)
+  IFS=$SEP read -r memp swapp MEM_TOTAL_B MEM_USED_B MEM_AVAIL_B MEM_CACHE_B MEM_CACHE_PCT SWAP_TOTAL_B SWAP_USED_B <<<"$memvals"
+  SYS_MEM=${memp:-?}; SYS_SWAP=$swapp
+
+  if [ "$z" -gt 10 ]; then flag 2 system "$z zombie processes: $stray"
+  elif [ "$z" -gt 1 ]; then flag 1 system "$z zombie processes: $stray"
+  elif [ "$z" -eq 1 ]; then flag 1 system "1 zombie process: $stray"; fi
+
+  if ! is_uint "$memp"; then
+    flag 1 system "memory usage could not be read from $MEMINFO"
+  elif [ "$memp" -ge "$MEM_CRIT" ]; then
+    flag 2 system "memory is ${memp}% in use ${D}(critical at ${MEM_CRIT}%)${N}"
+  elif [ "$memp" -ge "$MEM_WARN" ]; then
+    flag 1 system "memory is ${memp}% in use ${D}(warning at ${MEM_WARN}%)${N}"
+  fi
+  if is_uint "$swapp" && [ "$swapp" -ge "$SWAP_WARN" ]; then
+    flag 1 system "swap is ${swapp}% full ${D}(warning at ${SWAP_WARN}%)${N}"
+  fi
+
+  updates_probe
+  case "$UPDATES_STATE" in
+    "") ;;
+    unknown)
+      flag 1 system "pending updates could not be checked ${D}(checkupdates failed or is not installed)${N}" ;;
+    0) ;;
+    *)
+      if [ "$UPDATES_WARN" -gt 0 ] && [ "$UPDATES_STATE" -ge "$UPDATES_WARN" ]; then
+        flag 1 system "${UPDATES_STATE} package updates are pending ${D}(warning at ${UPDATES_WARN})${N}"
+      fi ;;
+  esac
+}
+
+btrfs_allocation_info() {
+  local mnt=$1 usage metrics size unallocated free pct used_pct state=unknown
+  if ! usage=$(probe 5 btrfs filesystem usage -b "$mnt" 2>/dev/null); then
+    printf 'unknown\t0\t0\t0\t0\t0\n'
+    return
+  fi
+  metrics=$(awk '
+    /Device size:/{size=$NF}
+    /Device unallocated:/{unallocated=$NF}
+    /Free \(estimated\):/{estimated=$NF}
+    /Free \(statfs, df\):/{statfs=$NF}
+    END {
+      free = statfs != "" ? statfs : estimated
+      if (size > 0 && unallocated != "")
+        printf "%.0f\t%.0f\t%.0f\t%d", size, unallocated, free + 0, unallocated * 100 / size
+    }' <<<"$usage")
+  [ -n "$metrics" ] || { printf 'unknown\t0\t0\t0\t0\t0\n'; return; }
+  IFS=$'\t' read -r size unallocated free pct <<<"$metrics"
+  used_pct=$(probe 5 df --output=pcent -- "$mnt" 2>/dev/null | tail -n 1)
+  used_pct=${used_pct//[!0-9]/}
+  if ! is_uint "$used_pct"; then
+    used_pct=$(( size > 0 ? (size - free) * 100 / size : 0 ))
+  fi
+  if [ "$pct" -ge 15 ]; then state=ok
+  elif [ "$used_pct" -ge "$DISK_WARN" ]; then state=capacity
+  elif [ "$pct" -lt 8 ]; then state=critical
+  else state=warn; fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$state" "$pct" "$used_pct" "$size" "$unallocated" "$free"
+}
+
+collect_btrfs() {
+  [ "$NO_BTRFS" = 1 ] && return 0
+  command -v btrfs >/dev/null 2>&1 || return 0
+  local fs_list mnt label esc smnt stats e errs=0 io_unknown=0
+  local last_us days res info state pct used_pct size unallocated free
+  local action_pct=101 action_fs="" action_lvl=0 capacity_pct=101 capacity_fs=""
+  local unknown=0 allocation_seen=0 lvl=0
+  fs_list=$(btrfs_filesystems)
+  [ -n "$fs_list" ] || return 0
+  BTRFS_PRESENT=1
+
+  while IFS=: read -r mnt label esc smnt; do
+    local fs_errs=0 scrub_days="" scrub_res=""
+    if [ -n "$smnt" ] && stats=$(probe 5 btrfs device stats "$smnt" 2>/dev/null); then
+      e=$(awk '{s+=$NF} END{print s+0}' <<<"$stats")
+      fs_errs=$e; errs=$((errs + e))
+    else
+      fs_errs=unknown; io_unknown=1
+    fi
+    last_us=$(probe 5 systemctl show "btrfs-scrub@$esc.timer" -p LastTriggerUSec --value 2>/dev/null)
+    if [ -n "$last_us" ] && [ "$last_us" != "n/a" ]; then
+      scrub_days=$(age_days "$last_us")
+      scrub_res=$(probe 5 systemctl show "btrfs-scrub@$esc.service" -p Result --value 2>/dev/null)
+      if [ "$scrub_res" != "success" ] && [ -n "$scrub_res" ]; then
+        lvl=2; flag 2 btrfs "scrub of $mnt failed ${D}(result: $scrub_res)${N}"
+      elif [ "$scrub_days" -gt 40 ]; then
+        [ "$lvl" -lt 1 ] && lvl=1
+        flag 1 btrfs "scrub of $mnt last ran ${scrub_days}d ago ${D}(expected within 40d)${N}"
+      fi
+    fi
+    local umnt=${smnt:-$mnt}
+    info=$(btrfs_allocation_info "$umnt")
+    IFS=$'\t' read -r state pct used_pct size unallocated free <<<"$info"
+    case "$state" in
+      critical)
+        allocation_seen=1
+        flag 2 btrfs "$mnt has only ${pct}% of its device unallocated ${D}($(human_bytes "$unallocated") of $(human_bytes "$size"), yet $(human_bytes "$free") free) — below the 8% critical mark${N}"
+        if [ "$action_lvl" -lt 2 ] || [ "$pct" -lt "$action_pct" ]; then
+          action_lvl=2; action_pct=$pct; action_fs=$label
+        fi ;;
+      warn)
+        allocation_seen=1
+        flag 1 btrfs "$mnt has only ${pct}% of its device unallocated ${D}($(human_bytes "$unallocated") of $(human_bytes "$size"), yet $(human_bytes "$free") free) — below the 15% comfort mark${N}"
+        if [ "$action_lvl" -eq 0 ] || { [ "$action_lvl" -eq 1 ] && [ "$pct" -lt "$action_pct" ]; }; then
+          action_lvl=1; action_pct=$pct; action_fs=$label
+        fi ;;
+      capacity)
+        allocation_seen=1
+        if [ "$pct" -lt "$capacity_pct" ]; then capacity_pct=$pct; capacity_fs=$label; fi ;;
+      ok) allocation_seen=1 ;;
+      *) unknown=1 ;;
+    esac
+    BTRFS_INFO+=("$mnt$SEP$label$SEP$used_pct$SEP$state$SEP$pct$SEP$size$SEP$unallocated$SEP$free$SEP$scrub_days$SEP$scrub_res$SEP$fs_errs")
+  done <<<"$fs_list"
+
+  last_us=$(probe 5 systemctl show fstrim.timer -p LastTriggerUSec --value 2>/dev/null)
+  if [ -n "$last_us" ] && [ "$last_us" != "n/a" ]; then
+    BTRFS_TRIM_DAYS=$(age_days "$last_us")
+    BTRFS_TRIM_RES=$(probe 5 systemctl show fstrim.service -p Result --value 2>/dev/null)
+    if [ "$BTRFS_TRIM_RES" != "success" ] && [ -n "$BTRFS_TRIM_RES" ]; then
+      lvl=2; flag 2 btrfs "fstrim failed ${D}(result: $BTRFS_TRIM_RES)${N}"
+    elif [ "$BTRFS_TRIM_DAYS" -gt 10 ]; then
+      [ "$lvl" -lt 1 ] && lvl=1
+      flag 1 btrfs "fstrim last ran ${BTRFS_TRIM_DAYS}d ago ${D}(expected weekly)${N}"
+    fi
+  fi
+
+  if [ "$action_lvl" -eq 2 ]; then
+    BTRFS_ALLOC_STATE=critical; BTRFS_ALLOC_LABEL=$action_fs; BTRFS_ALLOC_PCT=$action_pct; lvl=2
+  elif [ "$action_lvl" -eq 1 ]; then
+    BTRFS_ALLOC_STATE=warn; BTRFS_ALLOC_LABEL=$action_fs; BTRFS_ALLOC_PCT=$action_pct; [ "$lvl" -lt 1 ] && lvl=1
+  elif [ -n "$capacity_fs" ]; then
+    BTRFS_ALLOC_STATE=capacity; BTRFS_ALLOC_LABEL=$capacity_fs; BTRFS_ALLOC_PCT=$capacity_pct
+  elif [ "$allocation_seen" -eq 0 ] || [ "$unknown" -eq 1 ]; then
+    BTRFS_ALLOC_STATE=unknown; [ "$lvl" -lt 1 ] && lvl=1
+    flag 1 btrfs "allocation state could not be read for at least one filesystem ${D}(btrfs filesystem usage failed)${N}"
+  fi
+
+  BTRFS_TOTAL_ERRS=$errs; BTRFS_IO_UNKNOWN=$io_unknown
+  if [ "$errs" -gt 0 ]; then
+    lvl=2; flag 2 btrfs "$errs device I/O error(s) recorded across btrfs filesystems"
+  fi
+  if [ "$io_unknown" -eq 1 ]; then
+    [ "$lvl" -lt 1 ] && lvl=1
+    flag 1 btrfs "device error counters could not be read for at least one filesystem ${D}(no accessible mountpoint)${N}"
+  fi
+  BTRFS_SEV=$lvl
+  bump "$lvl"
+}
+
+collect_all() {
+  local spec t_label t_unit t_stale t_name
+  for spec in ${LEFT_SPEC[@]+"${LEFT_SPEC[@]}"}; do
+    case "$spec" in
+      timer:*)
+        IFS=: read -r _ t_label t_unit t_stale t_name <<<"$spec"
+        collect_timer "$t_label" "$t_unit" "$t_stale" "${t_name-}" ;;
+      snapshots)
+        collect_snapshots ;;
+    esac
+  done
+  collect_system
+  collect_services
+  collect_jobs
+  collect_storage
+  collect_btrfs
+}
+
+# ============================================================================
+# SLIM BOTTOM HUD (default mode: 2–3 crisp telemetry lines)
+# ============================================================================
+
+load_pct() {
+  awk -v l="${SYS_LOAD:-0}" -v c="${SYS_CORES:-1}" 'BEGIN {
+    if (l + 0 <= 0 || c + 0 <= 0) { print 0; exit }
+    p = int((l / c) * 100 + 0.5)
+    if (p > 100) p = 100
+    print p
+  }'
+}
+
+hud_header() {
+  local width=$1
+  local crit=0 warn=0 entry lvl sect msg verdict_dot verdict_txt count_txt="" sects="" tip_body=""
+  for entry in ${FINDINGS[@]+"${FINDINGS[@]}"}; do
+    IFS=$'\t' read -r lvl sect msg <<<"$entry"
+    [ "$lvl" -eq 2 ] && crit=$((crit + 1)) || warn=$((warn + 1))
+    case " $sects " in *" $sect "*) ;; *) sects="$sects${sects:+, }$sect" ;; esac
+    tip_body+="${tip_body:+$'\n'}$(glyph_for "$lvl") ${LBL}${sect}${N} ${msg}"
+  done
+  case $worst in
+    0) verdict_dot="${G}●${N}"; verdict_txt="${G}all systems healthy${N}"
+       tip_body="${OK} All checks passed — nothing flagged." ;;
+    1) verdict_dot="${Y}▲${N}"; verdict_txt="${Y}attention needed${N}" ;;
+    *) verdict_dot="${R}✖${N}"; verdict_txt="${R}problems detected${N}" ;;
+  esac
+  tip_body+=$'\n'"${D}Press d for the full system monitor.${N}"
+
+  if [ "$worst" -gt 0 ]; then
+    [ "$crit" -gt 0 ] && count_txt="${R}${crit} crit${N}"
+    [ "$crit" -gt 0 ] && [ "$warn" -gt 0 ] && count_txt+="${D}, ${N}"
+    [ "$warn" -gt 0 ] && count_txt+="${Y}${warn} warn${N}"
+    [ -n "$sects" ] && count_txt+=" ${D}(${sects})${N}"
+  fi
+
+  local badge="${verdict_dot} $(ic "$IC_HEALTH" "$LBL")${B}${TITLE}${N}  ${verdict_txt}"
+  [ -n "$count_txt" ] && badge+="  ${count_txt}"
+  badge=$(tip_wrap "${TITLE}" "$tip_body" "$badge")
+
+  local left="${BRD}${B_H}${B_H}${N} ${badge}"
+  local right=" ${D}[d] details${N} ${BRD}${B_H}${B_H}${N}"
+
+  vlen_set "$left"; local llen=$VLEN
+  vlen_set "$right"; local rlen=$VLEN
+  if [ "$(( llen + rlen + 2 ))" -gt "$width" ]; then
+    vtrunc_set "$left" "$(( width - rlen - 2 ))"
+    left=$TRUNC_OUT
+    vlen_set "$left"; llen=$VLEN
+  fi
+  local fill=$(( width - llen - rlen - 1 ))
+  [ "$fill" -lt 1 ] && fill=1
+  repeat_str "$B_H" "$fill"
+  printf '%s %s%s%s%s\n' "$left" "$BRD" "$REP_OUT" "$N" "$right"
+}
+
+hud_services_chip() {
+  [ "$SERVICES_ENABLED" = 1 ] || return 0
+  local lbl="" chip="" tip_body="" entry label sev status note scope unit
+  [ -z "$IC_SVC" ] && lbl="${LBL}svc${N} "
+  if [ "$SERVICES_TOTAL" -eq 0 ] && [ "$SERVICES_UNKNOWN" = 0 ]; then
+    chip="$(ic "$IC_SVC" "$D")${lbl}${D}none installed${N}"
+    tip_body="${D}None of the configured services are installed on this host.${N}"
+    tip_wrap "Services" "$tip_body" "$chip"
+    return
+  fi
+  for entry in ${SERVICE_INFO[@]+"${SERVICE_INFO[@]}"}; do
+    IFS=$SEP read -r label sev status note scope unit <<<"$entry"
+    tip_body+="${tip_body:+$'\n'}$(glyph_for "$sev") ${LBL}${label}${N}  ${status}  ${D}${unit} (${scope})${N}"
+  done
+  if [ "$SERVICES_FAIL" -gt 0 ] || [ "$SERVICES_WARN" -gt 0 ] || [ "$SERVICES_UNKNOWN" = 1 ]; then
+    local bad=""
+    for entry in ${SERVICE_INFO[@]+"${SERVICE_INFO[@]}"}; do
+      IFS=$SEP read -r label sev status _ _ _ <<<"$entry"
+      [ "$sev" -gt 0 ] && bad="$bad${bad:+, }$label $status"
+    done
+    local c=$Y; [ "$SERVICES_FAIL" -gt 0 ] && c=$R
+    chip="$(ic "$IC_SVC" "$c")${lbl}${bad}"
+    tip_wrap "Services" "$tip_body" "$chip"
+    return
+  fi
+  local extra=""
+  if [ "$SERVICES_OFF" -gt 0 ]; then
+    local offs=""
+    for entry in ${SERVICE_INFO[@]+"${SERVICE_INFO[@]}"}; do
+      IFS=$SEP read -r label sev status _ _ _ <<<"$entry"
+      case "$status" in *off*) offs="$offs${offs:+, }$label" ;; esac
+    done
+    extra=" ${D}(${offs} off)${N}"
+  fi
+  chip="$(ic "$IC_SVC" "$G")${lbl}${G}${SERVICES_ACTIVE}/${SERVICES_TOTAL}${N}${extra}"
+  tip_wrap "Services (${SERVICES_ACTIVE}/${SERVICES_TOTAL} active)" "$tip_body" "$chip"
+}
+
+hud_jobs_chip() {
+  local failed_total=$(( JOBS_FAILED_U + JOBS_FAILED_S ))
+  local retained_total=$(( JOBS_RETAINED_U + JOBS_RETAINED_S ))
+  local icon_c=$G out="" tip_body=""
+  if [ "$failed_total" -gt 0 ]; then
+    icon_c=$R
+    out="${R}${failed_total} failed${N} ${D}(${JOBS_FAILED_U}u/${JOBS_FAILED_S}s)${N}"
+    [ "$retained_total" -gt 0 ] && out+=" ${Y}${retained_total} retained${N} ${D}(${JOBS_RETAINED_U}u/${JOBS_RETAINED_S}s)${N}"
+  elif [ "$retained_total" -gt 0 ]; then
+    icon_c=$Y
+    out="${Y}${retained_total} retained${N} ${D}(${JOBS_RETAINED_U}u/${JOBS_RETAINED_S}s)${N}"
+  else
+    out="${HI}${JOBS_TIMERS}${N} ${D}jobs${N}"
+  fi
+  [ -n "$JOBS_BAD" ] && { [ "$icon_c" = "$G" ] && icon_c=$Y; out+=" ${Y}fail:${JOBS_BAD}${N}"; }
+  if [ "$JOBS_UNKNOWN" = 1 ]; then
+    [ "$icon_c" = "$G" ] && icon_c=$Y
+    out+=" ${Y}unknown${N}"
+  fi
+  tip_body="${HI}${JOBS_TIMERS}${N} active user timers"
+  if [ "$failed_total" -gt 0 ]; then
+    tip_body+=$'\n'"${ER} ${R}${failed_total} failed${N} (${JOBS_FAILED_U} user, ${JOBS_FAILED_S} system)"
+  else
+    tip_body+=$'\n'"${OK} ${G}0 failed systemd units${N}"
+  fi
+  [ "$retained_total" -gt 0 ] && tip_body+=$'\n'"${WA} ${Y}${retained_total} retained automounts${N} (${JOBS_RETAINED_U}u/${JOBS_RETAINED_S}s)"
+  [ -n "$JOBS_BAD" ] && tip_body+=$'\n'"${WA} Unsuccessful timer jobs:${JOBS_BAD}"
+  [ "$JOBS_UNKNOWN" = 1 ] && tip_body+=$'\n'"${WA} systemctl --failed state could not be read"
+  local lbl=""; [ -z "$IC_JOBS" ] && lbl="${LBL}jobs${N} "
+  tip_wrap "Systemd Jobs" "$tip_body" "$(ic "$IC_JOBS" "$icon_c")${lbl}${out}"
+}
+
+hud_vitals_line() {
+  local width=$1
+  local lpct mc sc lc dc parts=()
+
+  # CPU / Load
+  lpct=$(load_pct)
+  lc=$(pct_color "$lpct" 75 100)
+  bar_thin_set "$lpct" 6 75 100
+  local l_lbl=""; [ -z "$IC_CPU" ] && l_lbl="${LBL}load${N} "
+  local cpu_tip="${LBL}Load${N}  1m ${HI}${SYS_LOAD}${N}  5m ${HI}${SYS_LOAD5}${N}  15m ${HI}${SYS_LOAD15}${N}  ${D}(${SYS_CORES} cores)${N}"
+  [ -n "$SYS_TASKS" ] && cpu_tip+=$'\n'"${LBL}Tasks${N} ${HI}${SYS_TASKS}${N} ${D}(running/total)${N}"
+  [ -n "$SYS_TEMP" ] && cpu_tip+=$'\n'"${LBL}Temp${N}  ${ACC}${SYS_TEMP}${N}"
+  if [ -n "$SET_POWER_PROFILE" ] || [ -n "$SET_CPU_GOV" ]; then
+    local pbit=""
+    [ -n "$SET_POWER_PROFILE" ] && pbit="${HI}${SET_POWER_PROFILE}${N}"
+    [ -n "$SET_CPU_GOV" ] && pbit+="${pbit:+ · }${D}${SET_CPU_GOV}${N}"
+    [ -n "$SET_CPU_BOOST" ] && pbit+=" ${D}(boost ${SET_CPU_BOOST})${N}"
+    cpu_tip+=$'\n'"${LBL}Power${N} ${pbit}"
+  fi
+  parts+=("$(tip_wrap "Compute" "$cpu_tip" "$(ic "$IC_CPU" "$lc")${l_lbl}${HI}${SYS_LOAD}${N}${D}/${SYS_CORES}${N} ${BAR_OUT}")")
+
+  # Memory & Swap
+  mc=$(pct_color "$SYS_MEM" "$MEM_WARN" "$MEM_CRIT")
+  bar_thin_set "$SYS_MEM" 6 "$MEM_WARN" "$MEM_CRIT"
+  local m_lbl=""; [ -z "$IC_MEM" ] && m_lbl="${LBL}mem${N} "
+  local mem_chip="$(ic "$IC_MEM" "$mc")${m_lbl}${mc}${SYS_MEM}%${N} ${BAR_OUT}"
+  local mem_tip=""
+  if is_uint "$SYS_MEM" && [ "$MEM_TOTAL_B" -gt 0 ]; then
+    mem_tip="${LBL}RAM${N}   ${mc}${SYS_MEM}%${N}  ${HI}$(human_bytes "$MEM_USED_B")${N} / $(human_bytes "$MEM_TOTAL_B")"
+    mem_tip+=$'\n'"${LBL}Avail${N} ${HI}$(human_bytes "$MEM_AVAIL_B")${N}"
+    [ "$MEM_CACHE_B" -gt 0 ] && mem_tip+="  ${D}(cache ${MEM_CACHE_PCT}%)${N}"
+  else
+    mem_tip="${WA} Memory usage could not be read from ${MEMINFO}"
+  fi
+  if is_uint "$SYS_SWAP"; then
+    sc=$D; [ "$SYS_SWAP" -ge "$SWAP_WARN" ] && sc=$Y
+    mem_chip+=" ${sc}swp ${SYS_SWAP}%${N}"
+    mem_tip+=$'\n'"${LBL}Swap${N}  ${sc}${SYS_SWAP}%${N}  ${HI}$(human_bytes "$SWAP_USED_B")${N} / $(human_bytes "$SWAP_TOTAL_B")"
+  fi
+  mem_tip+=$'\n'"${D}Warn ${MEM_WARN}% · Crit ${MEM_CRIT}% · Swap warn ${SWAP_WARN}%${N}"
+  parts+=("$(tip_wrap "Memory & Swap" "$mem_tip" "$mem_chip")")
+
+  # Storage (fullest mount + bar; tooltip lists EVERY mounted filesystem)
+  if [ ${#STORAGE_INFO[@]} -gt 0 ]; then
+    dc=$(pct_color "$STORAGE_WORST_PCT" "$DISK_WARN" "$DISK_CRIT")
+    bar_thin_set "$STORAGE_WORST_PCT" 6 "$DISK_WARN" "$DISK_CRIT"
+    local d_lbl=""; [ -z "$IC_DISK" ] && d_lbl="${LBL}disk${N} "
+    local extra=""
+    [ "$STORAGE_OVER_COUNT" -gt 1 ] && extra=" ${dc}+$((STORAGE_OVER_COUNT - 1))${N}"
+    local disk_tip="" entry _dev _sz _us _av _pc _mnt _nm _lv _c
+    for entry in "${STORAGE_INFO[@]}"; do
+      IFS=$SEP read -r _dev _sz _us _av _pc _mnt _nm _lv <<<"$entry"
+      _c=$(pct_color "$_pc" "$DISK_WARN" "$DISK_CRIT")
+      disk_tip+="${disk_tip:+$'\n'}$(printf '%s %-16s %s%3d%%%s  %s / %s  %s(%s free)%s' \
+        "$(glyph_for "$_lv")" "${_mnt:0:16}" "$_c" "$_pc" "$N" \
+        "$(human_bytes "$_us")" "$(human_bytes "$_sz")" "$D" "$(human_bytes "$_av")" "$N")"
+    done
+    local mword="mounts"; [ "${#STORAGE_INFO[@]}" -eq 1 ] && mword="mount"
+    parts+=("$(tip_wrap "Storage (${#STORAGE_INFO[@]} ${mword})" "$disk_tip" \
+      "$(ic "$IC_DISK" "$dc")${d_lbl}${HI}${STORAGE_WORST_NAME}${N} ${dc}${STORAGE_WORST_PCT}%${N} ${BAR_OUT}${extra}")")
+  fi
+
+  # Services
+  if [ "$SERVICES_ENABLED" = 1 ]; then
+    parts+=("$(hud_services_chip)")
+  fi
+
+  # Jobs
+  parts+=("$(hud_jobs_chip)")
+
+  # Zombies (only surfaced when stray zombies exist, keeping healthy HUD quiet)
+  if [ "$ZOMBIE_STRAY" -gt 0 ]; then
+    local zc=$Y z_tip="" entry pid comm ppid pcomm kind
+    [ "$ZOMBIE_STRAY" -gt 10 ] && zc=$R
+    for entry in ${ZOMBIES[@]+"${ZOMBIES[@]}"}; do
+      IFS=$'\t' read -r pid comm ppid pcomm kind <<<"$entry"
+      [ "$kind" = stray ] || continue
+      z_tip+="${z_tip:+$'\n'}${WA} ${HI}${comm}${N} ${D}(pid ${pid}) ← ${pcomm} (pid ${ppid})${N}"
+    done
+    [ "$ZOMBIE_BENIGN" -gt 0 ] && z_tip+=$'\n'"${D}+${ZOMBIE_BENIGN} benign ignored${N}"
+    z_tip+=$'\n'"${D}Restart parent to reap, or use --benign-zombie.${N}"
+    parts+=("$(tip_wrap "Zombie Processes" "$z_tip" "$(ic "$IC_ZOMBIE" "$zc")${zc}${ZOMBIE_STRAY}z${N}")")
+  fi
+
+  # Updates (only when --updates is enabled)
+  case "$UPDATES_STATE" in
+    "") ;;
+    unknown)
+      parts+=("$(tip_wrap "Updates" "${WA} checkupdates failed or is not installed." \
+        "$(ic "$IC_UPD" "$Y")${Y}updates unknown${N}")") ;;
+    0)
+      parts+=("$(tip_wrap "Updates" "${OK} All packages are up to date." \
+        "$(ic "$IC_UPD" "$G")${G}up to date${N}")") ;;
+    *)
+      local u_tip="${HI}${UPDATES_STATE}${N} package updates pending."$'\n'"${D}Inspect with: checkupdates${N}"
+      if [ "$UPDATES_WARN" -gt 0 ] && [ "$UPDATES_STATE" -ge "$UPDATES_WARN" ]; then
+        parts+=("$(tip_wrap "Updates" "$u_tip" "$(ic "$IC_UPD" "$Y")${Y}${UPDATES_STATE} updates${N}")")
+      else
+        parts+=("$(tip_wrap "Updates" "$u_tip" "$(ic "$IC_UPD" "$D")${D}${UPDATES_STATE} updates${N}")")
+      fi ;;
+  esac
+
+  if [ "$SINGLE_COLUMN" = 1 ]; then
+    local p
+    for p in "${parts[@]}"; do
+      printf ' %s\n' "$p"
+    done
+    return
+  fi
+
+  # Join chips horizontally with clean 2-space rhythm; wrap cleanly onto a
+  # second vitals line only on very narrow terminals.
+  local line="" cur_len=1 p
+  for p in "${parts[@]}"; do
+    vlen_set "$p"
+    if [ -z "$line" ]; then
+      line=" $p"
+      cur_len=$(( 1 + VLEN ))
+    elif [ "$(( cur_len + 2 + VLEN ))" -le "$width" ]; then
+      line+="  $p"
+      cur_len=$(( cur_len + 2 + VLEN ))
+    else
+      printf '%s\n' "$line"
+      line=" $p"
+      cur_len=$(( 1 + VLEN ))
+    fi
+  done
+  [ -n "$line" ] && printf '%s\n' "$line"
+}
+
+hud_protection_and_btrfs_line() {
+  local width=$1
+  local left_chips=() right_chip="" entry label unit status last next note g sev short_str
+
+  # Scheduled timers
+  for entry in ${TIMER_INFO[@]+"${TIMER_INFO[@]}"}; do
+    IFS=$SEP read -r label unit status last next note g sev short_str <<<"$entry"
+    local ic_ch=$IC_BACKUP
+    case "$label" in *clean*|*trim*|*prune*) ic_ch=$IC_CLEAN ;; esac
+    local ic_c=$G; [ "$sev" -eq 1 ] && ic_c=$Y; [ "$sev" -eq 2 ] && ic_c=$R
+    local t_tip="${LBL}Unit${N}   ${unit}.timer"$'\n'"${LBL}Status${N} ${status}"$'\n'"${LBL}Last${N}   ${last}  ${D}·${N}  ${LBL}Next${N} ${next}"
+    [ -n "$note" ] && t_tip+=$'\n'"${D}${note}${N}"
+    left_chips+=("$(tip_wrap "${label}" "$t_tip" "$(ic "$ic_ch" "$ic_c")${LBL}${label}${N} ${short_str}")")
+  done
+
+  # Snapshots
+  if [ "$SNAP_ENABLED" -eq 1 ]; then
+    local snap_c=$G snap_val="" s_tip="" s_title="Snapshots"
+    [ "$SNAP_BACKEND" = limine ] && s_title="Snapper / Limine Snapshots"
+    [ "$SNAP_BACKEND" = timeshift ] && s_title="Timeshift Snapshots"
+    local age_disp=${SNAP_AGE_STR:-${SNAP_AGE_H}h}
+    case "$SNAP_STATUS" in
+      missing-cfg)
+        snap_c=$Y; snap_val="${Y}missing${N}"
+        s_tip="${WA} ${SNAP_SOURCE} is missing or unreadable."$'\n'"${D}Pass --limine-conf or --grub-btrfs-cfg if stored elsewhere.${N}" ;;
+      none)
+        snap_c=$R; snap_val="${R}none${N}"
+        s_tip="${ER} No snapshots listed in ${SNAP_SOURCE}." ;;
+      stale)
+        snap_c=$R; snap_val="${R}${age_disp} stale${N}"
+        s_tip="${ER} Newest: ${SNAP_NEWEST} (${age_disp} old)"$'\n'"Kept: ${SNAP_COUNT} / ${SNAPSHOT_MAX}" ;;
+      late)
+        snap_c=$Y; snap_val="${Y}${age_disp} late${N}"
+        s_tip="${WA} Newest: ${SNAP_NEWEST} (${age_disp} old)"$'\n'"Kept: ${SNAP_COUNT} / ${SNAPSHOT_MAX}" ;;
+      ok)
+        snap_val="${G}${age_disp}${N} ${D}(${SNAP_COUNT})${N}"
+        s_tip="${OK} Newest: ${SNAP_NEWEST} (${age_disp} ago)"$'\n'"Kept: ${SNAP_COUNT} / ${SNAPSHOT_MAX}  ${D}(${SNAP_SOURCE})${N}"
+        if [ "$SNAP_COUNT" -gt "$SNAPSHOT_MAX" ]; then
+          snap_c=$Y; snap_val="${Y}${age_disp} (${SNAP_COUNT}!)${N}"
+          s_tip+=$'\n'"${WA} Above ${SNAPSHOT_MAX} limit — check snapshot pruning."
+        fi ;;
+    esac
+    left_chips+=("$(tip_wrap "$s_title" "$s_tip" "$(ic "$IC_SNAP" "$snap_c")${LBL}snap${N} ${snap_val}")")
+  fi
+
+  # Btrfs compact strip
+  if [ "$BTRFS_PRESENT" -eq 1 ]; then
+    local bc=$G scrub_max=-1 scrub_bad=0 scrub_txt="" b_tip=""
+    local _mnt _lbl _up _st _unp _sz _unb _fr _sd _sr _er _g _pc
+    for entry in ${BTRFS_INFO[@]+"${BTRFS_INFO[@]}"}; do
+      IFS=$SEP read -r _mnt _lbl _up _st _unp _sz _unb _fr _sd _sr _er <<<"$entry"
+      if [ -n "$_sd" ]; then
+        [ "$_sd" -gt "$scrub_max" ] && scrub_max=$_sd
+        [ -n "$_sr" ] && [ "$_sr" != "success" ] && scrub_bad=1
+      fi
+      case "$_st" in
+        critical) _g=$ER; _pc=$R ;;
+        warn|capacity|unknown) _g=$WA; _pc=$Y ;;
+        *) _g=$OK; _pc=$G ;;
+      esac
+      [ "$_er" != 0 ] && _g=$ER
+      local s_bit="—"; [ -n "$_sd" ] && s_bit="${_sd}d"
+      b_tip+="${b_tip:+$'\n'}$(printf '%s %-12s used %2s%%  %sunalloc %s%%%s (%s)  scrub %s  err %s' \
+        "$_g" "${_mnt:0:12}" "$_up" "$_pc" "$_unp" "$N" "$(human_bytes "$_unb")" "$s_bit" "$_er")"
+    done
+    if [ "$scrub_bad" -eq 1 ]; then scrub_txt="${R}scrub fail${N}"
+    elif [ "$scrub_max" -ge 0 ]; then
+      local sc=$G; [ "$scrub_max" -gt 40 ] && sc=$Y
+      scrub_txt="scrub ${sc}${scrub_max}d${N}"
+    fi
+    local trim_txt=""
+    if [ -n "$BTRFS_TRIM_DAYS" ]; then
+      local tc=$G
+      if [ -n "$BTRFS_TRIM_RES" ] && [ "$BTRFS_TRIM_RES" != "success" ]; then tc=$R
+      elif [ "$BTRFS_TRIM_DAYS" -gt 10 ]; then tc=$Y; fi
+      trim_txt="trim ${tc}${BTRFS_TRIM_DAYS}d${N}"
+      b_tip+=$'\n'"${D}fstrim: ${BTRFS_TRIM_DAYS}d ago${N}"
+    fi
+    local alloc_txt=""
+    case "$BTRFS_ALLOC_STATE" in
+      critical) alloc_txt="alloc ${R}${BTRFS_ALLOC_LABEL} ${BTRFS_ALLOC_PCT}% unalloc${N}" ;;
+      warn)     alloc_txt="alloc ${Y}${BTRFS_ALLOC_LABEL} ${BTRFS_ALLOC_PCT}% unalloc${N}" ;;
+      capacity) alloc_txt="alloc ${D}${BTRFS_ALLOC_LABEL} capacity-bound${N}" ;;
+      unknown)  alloc_txt="alloc ${Y}unknown${N}" ;;
+      ok)       alloc_txt="alloc ${G}ok${N}" ;;
+    esac
+    local io_txt="${G}0 err${N}"
+    if [ "$BTRFS_TOTAL_ERRS" -gt 0 ]; then io_txt="${R}${BTRFS_TOTAL_ERRS} io err${N}"
+    elif [ "$BTRFS_IO_UNKNOWN" -eq 1 ]; then io_txt="${Y}io ?${N}"; fi
+    [ "$BTRFS_SEV" -eq 1 ] && bc=$Y
+    [ "$BTRFS_SEV" -eq 2 ] && bc=$R
+
+    local b_bits=""
+    [ -n "$scrub_txt" ] && b_bits+="${scrub_txt}  "
+    [ -n "$trim_txt" ] && b_bits+="${trim_txt}  "
+    b_bits+="${alloc_txt}  ${io_txt}"
+    right_chip=$(tip_wrap "Btrfs Health" "$b_tip" "$(ic "$IC_BTRFS" "$bc")${LBL}btrfs${N} ${b_bits}")
+  fi
+
+  [ ${#left_chips[@]} -eq 0 ] && [ -z "$right_chip" ] && return 0
+
+  if [ "$SINGLE_COLUMN" = 1 ]; then
+    local c
+    for c in ${left_chips[@]+"${left_chips[@]}"}; do printf ' %s\n' "$c"; done
+    [ -n "$right_chip" ] && printf ' %s\n' "$right_chip"
+    return
+  fi
+
+  local left_line="" c
+  for c in ${left_chips[@]+"${left_chips[@]}"}; do
+    left_line+="${left_line:+  }$c"
+  done
+  if [ -n "$left_line" ] && [ -n "$right_chip" ]; then
+    local combined=" ${left_line}  ${BRD}${B_V}${N}  ${right_chip}"
+    vlen_set "$combined"
+    if [ "$VLEN" -le "$width" ]; then
+      printf '%s\n' "$combined"
+    else
+      printf ' %s\n' "$left_line"
+      printf ' %s\n' "$right_chip"
+    fi
+  elif [ -n "$left_line" ]; then
+    printf ' %s\n' "$left_line"
+  else
+    printf ' %s\n' "$right_chip"
+  fi
+}
+
+render_hud() {
+  local width
+  width=$(resolve_width 104)
+  collect_all
+  sample_cpu_temp
+  [ "$TOOLTIPS_ENABLED" = 1 ] && sample_power_quick
+  hud_header "$width"
+  hud_vitals_line "$width"
+  hud_protection_and_btrfs_line "$width"
+}
+
+# ============================================================================
+# BTOP-STYLE MONITOR POPUP (--details)
+# ============================================================================
+
+host_uptime_str() {
+  [ -r /proc/uptime ] || return 0
+  awk '{
+    s = int($1)
+    d = int(s / 86400); s %= 86400
+    h = int(s / 3600); s %= 3600
+    m = int(s / 60)
+    if (d > 0) printf "%dd %dh", d, h
+    else if (h > 0) printf "%dh %dm", h, m
+    else printf "%dm", m
+  }' /proc/uptime 2>/dev/null
+}
+
+details_banner() {
+  local width=$1 margin=$2
+  local host kernel up now_hm
+  host=$(cat /etc/hostname 2>/dev/null || hostname 2>/dev/null || printf 'localhost')
+  kernel=$(uname -r 2>/dev/null | cut -d- -f1-2)
+  up=$(host_uptime_str)
+  now_hm=$(date +%H:%M)
+
+  local crit=0 warn=0 entry lvl
+  for entry in ${FINDINGS[@]+"${FINDINGS[@]}"}; do
+    IFS=$'\t' read -r lvl _ _ <<<"$entry"
+    [ "$lvl" -eq 2 ] && crit=$((crit + 1)) || warn=$((warn + 1))
+  done
+
+  local verdict=""
+  case $worst in
+    0) verdict="${G}● all systems healthy${N}" ;;
+    1) verdict="${Y}▲ attention needed${N}" ;;
+    *) verdict="${R}✖ problems detected${N}" ;;
+  esac
+  if [ "$worst" -gt 0 ]; then
+    verdict+=" ${D}·${N} "
+    [ "$crit" -gt 0 ] && verdict+="${R}${crit} critical${N}"
+    [ "$crit" -gt 0 ] && [ "$warn" -gt 0 ] && verdict+=", "
+    [ "$warn" -gt 0 ] && verdict+="${Y}${warn} warning$([ "$warn" -eq 1 ] || printf s)${N}"
+  fi
+
+  local left="$(ic "$IC_HOST" "$LBL")${B}${TITLE}${N}  ${ACC}${host}${N}"
+  [ -n "$kernel" ] && left+=" ${D}Linux ${kernel}${N}"
+  [ -n "$up" ] && left+=" ${D}up ${up}${N}"
+  local right="${verdict}  ${D}${now_hm}${N}"
+
+  vlen_set "$left"; local llen=$VLEN
+  vlen_set "$right"; local rlen=$VLEN
+  local pad=$(( width - llen - rlen ))
+  if [ "$pad" -ge 2 ]; then
+    printf '%s%s%*s%s\n' "$margin" "$left" "$pad" '' "$right"
+  else
+    printf '%s%s\n%s%s\n' "$margin" "$left" "$margin" "$right"
+  fi
+}
+
+render_alerts_card() {
+  local width=$1 margin=$2
+  [ ${#FINDINGS[@]} -eq 0 ] && {
+    # Quiet single-line healthy confirmation ribbon so tests & users see it.
+    card_begin "$width" "$IC_HEALTH" "Status" "${G}0 alerts${N}" "$BRD"
+    card_row "$width" "${OK} Nothing is flagged — every check passed." "$BRD"
+    card_end "$width" "$BRD"
+    emit_card "$margin"
+    return
+  }
+
+  local border_c=$Y crit=0 warn=0 entry lvl sect msg
+  [ "$worst" -eq 2 ] && border_c=$R
+  for entry in "${FINDINGS[@]}"; do
+    IFS=$'\t' read -r lvl _ _ <<<"$entry"
+    [ "$lvl" -eq 2 ] && crit=$((crit + 1)) || warn=$((warn + 1))
+  done
+  local meta=""
+  [ "$crit" -gt 0 ] && meta+="${R}${crit} critical${N}"
+  [ "$crit" -gt 0 ] && [ "$warn" -gt 0 ] && meta+="${D}, ${N}"
+  [ "$warn" -gt 0 ] && meta+="${Y}${warn} warning$([ "$warn" -eq 1 ] || printf s)${N}"
+
+  card_begin "$width" "$IC_ALERT" "Flagged" "$meta" "$border_c"
+  for lvl in 2 1; do
+    for entry in "${FINDINGS[@]}"; do
+      IFS=$'\t' read -r l sect msg <<<"$entry"
+      [ "$l" -eq "$lvl" ] || continue
+      local g prefix cont
+      g=$(glyph_for "$lvl")
+      printf -v prefix '%s %s%-9s%s ' "$g" "$LBL" "$sect" "$N"
+      cont="            "
+      card_wrap_item "$width" "$prefix" "$msg" "$cont" "$border_c"
+    done
+  done
+  card_end "$width" "$border_c"
+  emit_card "$margin"
+}
+
+build_compute_card() {
+  local w=$1
+  local bar_w=$(( w - 41 ))
+  [ "$bar_w" -lt 8 ] && bar_w=8
+  [ "$bar_w" -gt 16 ] && bar_w=16
+
+  local meta="${D}${SYS_CORES} cores${N}"
+  [ -n "$SYS_TEMP" ] && meta="${ACC}$(ic "$IC_TEMP" "$ACC")${SYS_TEMP}${N} ${D}·${N} ${meta}"
+  card_begin "$w" "$IC_CPU" "Compute" "$meta" "$BRD"
+
+  # CPU bar (if /proc/stat gave us a live delta)
+  if is_uint "$SYS_CPU_PCT"; then
+    local cc
+    cc=$(pct_color "$SYS_CPU_PCT" 75 92)
+    bar_meter_set "$SYS_CPU_PCT" "$bar_w" 75 92
+    card_row "$w" "$(printf '%s%-5s%s %s %s%3d%%%s  %susr %2s%% sys %2s%% io %s%%%s' \
+      "$LBL" "CPU" "$N" "$BAR_OUT" "$cc" "$SYS_CPU_PCT" "$N" \
+      "$D" "$SYS_CPU_USR" "$SYS_CPU_SYS" "$SYS_CPU_IO" "$N")" "$BRD"
+  fi
+
+  # Load bar vs core count
+  local lpct lc
+  lpct=$(load_pct)
+  lc=$(pct_color "$lpct" 75 100)
+  bar_meter_set "$lpct" "$bar_w" 75 100
+  card_row "$w" "$(printf '%s%-5s%s %s %s%5s%s  %s5m %s  15m %s%s' \
+    "$LBL" "Load" "$N" "$BAR_OUT" "$lc" "$SYS_LOAD" "$N" \
+    "$D" "$SYS_LOAD5" "$SYS_LOAD15" "$N")" "$BRD"
+
+  # Tasks + Zombie summary
+  local zg=$OK zword="zombies"
+  [ "$ZOMBIE_STRAY" -eq 1 ] && zword="zombie"
+  if [ "$ZOMBIE_STRAY" -gt 10 ]; then zg=$ER
+  elif [ "$ZOMBIE_STRAY" -gt 0 ]; then zg=$WA; fi
+  local task_bit=""
+  [ -n "$SYS_TASKS" ] && task_bit="${LBL}Tasks${N} ${HI}${SYS_TASKS}${N}   "
+  card_row "$w" "${task_bit}${zg} ${HI}${ZOMBIE_STRAY}${N} ${zword} ${D}(${ZOMBIE_BENIGN} benign)${N}" "$BRD"
+
+  # Updates row if enabled
+  case "$UPDATES_STATE" in
+    "") ;;
+    unknown) card_row "$w" "${WA} $(ic "$IC_UPD" "$Y")${Y}updates unknown${N} ${D}(checkupdates failed)${N}" "$BRD" ;;
+    0)       card_row "$w" "${OK} $(ic "$IC_UPD" "$G")${G}packages up to date${N}" "$BRD" ;;
+    *)
+      local ug=$OK uc=$D
+      if [ "$UPDATES_WARN" -gt 0 ] && [ "$UPDATES_STATE" -ge "$UPDATES_WARN" ]; then ug=$WA; uc=$Y; fi
+      card_row "$w" "${ug} $(ic "$IC_UPD" "$uc")${uc}${UPDATES_STATE} updates pending${N} ${D}(checkupdates)${N}" "$BRD" ;;
+  esac
+
+  card_end "$w" "$BRD"
+}
+
+build_memory_card() {
+  local w=$1
+  local bar_w=$(( w - 37 ))
+  [ "$bar_w" -lt 8 ] && bar_w=8
+  [ "$bar_w" -gt 18 ] && bar_w=18
+
+  local meta=""
+  if [ "$MEM_TOTAL_B" -gt 0 ]; then
+    meta="${D}$(human_bytes "$MEM_TOTAL_B") total${N}"
+  fi
+  card_begin "$w" "$IC_MEM" "Memory & Swap" "$meta" "$BRD"
+
+  if is_uint "$SYS_MEM"; then
+    local mc
+    mc=$(pct_color "$SYS_MEM" "$MEM_WARN" "$MEM_CRIT")
+    bar_mem_set "$SYS_MEM" "$MEM_CACHE_PCT" "$bar_w" "$MEM_WARN" "$MEM_CRIT"
+    local m_frac=""
+    [ "$MEM_TOTAL_B" -gt 0 ] && m_frac="  ${HI}$(human_bytes "$MEM_USED_B")${N}${D} / $(human_bytes "$MEM_TOTAL_B")${N}"
+    card_row "$w" "$(printf '%s%-5s%s %s %s%3d%%%s%s' \
+      "$LBL" "RAM" "$N" "$BAR_OUT" "$mc" "$SYS_MEM" "$N" "$m_frac")" "$BRD"
+
+    if [ "$MEM_TOTAL_B" -gt 0 ] && [ "$MEM_CACHE_B" -gt 0 ]; then
+      local c_cells e_cells c_str e_str
+      c_cells=$(( (MEM_CACHE_PCT * bar_w + 50) / 100 ))
+      [ "$MEM_CACHE_PCT" -gt 0 ] && [ "$c_cells" -eq 0 ] && c_cells=1
+      [ "$c_cells" -gt "$bar_w" ] && c_cells=$bar_w
+      e_cells=$(( bar_w - c_cells ))
+      repeat_str "$BAR_CACHE" "$c_cells"; c_str=$REP_OUT
+      repeat_str "$BAR_EMPTY" "$e_cells"; e_str=$REP_OUT
+      local cache_bar="${ACC}${c_str}${TRK}${e_str}${N}"
+      card_row "$w" "$(printf '%s%-5s%s %s %s%3d%%%s  %s%s avail%s' \
+        "$D" "Cache" "$N" "$cache_bar" "$ACC" "$MEM_CACHE_PCT" "$N" \
+        "$D" "$(human_bytes "$MEM_AVAIL_B")" "$N")" "$BRD"
+    elif [ "$MEM_TOTAL_B" -gt 0 ]; then
+      card_row "$w" "$(printf '%s%-5s%s %s%s available%s  %s(warn %s%% / crit %s%%)%s' \
+        "$D" "Avail" "$N" "$HI" "$(human_bytes "$MEM_AVAIL_B")" "$N" \
+        "$D" "$MEM_WARN" "$MEM_CRIT" "$N")" "$BRD"
+    fi
+  else
+    card_row "$w" "${WA} ${Y}memory could not be read from ${MEMINFO}${N}" "$BRD"
+  fi
+
+  if is_uint "$SYS_SWAP"; then
+    local sc
+    sc=$(pct_color "$SYS_SWAP" "$SWAP_WARN" 100)
+    bar_meter_set "$SYS_SWAP" "$bar_w" "$SWAP_WARN" 100
+    local s_frac=""
+    [ "$SWAP_TOTAL_B" -gt 0 ] && s_frac="  ${HI}$(human_bytes "$SWAP_USED_B")${N}${D} / $(human_bytes "$SWAP_TOTAL_B")${N}"
+    card_row "$w" "$(printf '%s%-5s%s %s %s%3d%%%s%s' \
+      "$LBL" "Swap" "$N" "$BAR_OUT" "$sc" "$SYS_SWAP" "$N" "$s_frac")" "$BRD"
+  else
+    card_row "$w" "${D}Swap  not configured${N}" "$BRD"
+  fi
+
+  # Pressure advice when memory or swap is hot
+  if is_uint "$SYS_MEM" && { [ "$SYS_MEM" -ge "$MEM_WARN" ] || { is_uint "$SYS_SWAP" && [ "$SYS_SWAP" -ge "$SWAP_WARN" ]; }; }; then
+    card_wrap_item "$w" "${WA} " \
+      "High memory pressure — risk of swap storm. Inspect: ps -eo rss,comm --sort=-rss | head" \
+      "  " "$BRD"
+  fi
+
+  card_end "$w" "$BRD"
+}
+
+largest_directories_card() {
+  local w=$1 mnt=$2 scan scan_status bytes path shown=0 heading
+  if ! command -v timeout >/dev/null 2>&1; then
+    card_row "$w" "    ${D}Largest-directory scan unavailable (timeout not installed).${N}" "$BRD"
+    return
+  fi
+  scan=$(timeout 3s du -x -B1 --max-depth=1 -- "$mnt" 2>/dev/null)
+  scan_status=$?
+  if [ "$scan_status" -eq 0 ]; then heading='Largest child directories:'
+  else heading='Largest readable child directories found before the scan stopped:'; fi
+  [ -n "$scan" ] && card_row "$w" "    ${D}${heading}${N}" "$BRD"
+  while IFS=$'\t' read -r bytes path; do
+    [ -n "$bytes" ] && [ -n "$path" ] && [ "$path" != "$mnt" ] || continue
+    card_row "$w" "      ${HI}${path}${N} — $(human_bytes "$bytes")" "$BRD"
+    shown=$((shown + 1))
+  done < <(sort -nr -k1,1 <<<"$scan" | head -n 5)
+  [ "$shown" -gt 0 ] || card_row "$w" "    ${D}No readable child-directory sizes were returned.${N}" "$BRD"
+  if [ "$scan_status" -eq 124 ]; then
+    card_row "$w" "    ${D}Directory scan stopped after 3 seconds; the list is partial.${N}" "$BRD"
+  elif [ "$scan_status" -ne 0 ]; then
+    card_row "$w" "    ${D}Directory scan was incomplete (exit ${scan_status}); unreadable paths were skipped.${N}" "$BRD"
+  fi
+}
+
+render_storage_card() {
+  local width=$1 margin=$2 mword="mounts"
+  [ "${#STORAGE_INFO[@]}" -eq 1 ] && mword="mount"
+  local meta="${D}${#STORAGE_INFO[@]} ${mword} · warn ${DISK_WARN}% / crit ${DISK_CRIT}%${N}"
+  card_begin "$width" "$IC_DISK" "Storage" "$meta" "$BRD"
+
+  if [ ${#STORAGE_INFO[@]} -eq 0 ]; then
+    card_row "$width" "${WA} No local filesystems found." "$BRD"
+    card_end "$width" "$BRD"
+    emit_card "$margin"
+    return
+  fi
+
+  local path_w=16 bar_w=20 entry dev size used avail pct mnt name lvl c g
+  [ "$width" -lt 88 ] && { path_w=12; bar_w=12; }
+  for entry in "${STORAGE_INFO[@]}"; do
+    IFS=$SEP read -r dev size used avail pct mnt name lvl <<<"$entry"
+    g=$(glyph_for "$lvl")
+    c=$(pct_color "$pct" "$DISK_WARN" "$DISK_CRIT")
+    bar_meter_set "$pct" "$bar_w" "$DISK_WARN" "$DISK_CRIT"
+    local mnt_disp=$mnt
+    [ "${#mnt_disp}" -gt "$path_w" ] && mnt_disp="${mnt_disp:0:$((path_w - 1))}${ELLIP}"
+    local used_h size_h avail_h
+    used_h=$(human_bytes "$used")
+    size_h=$(human_bytes "$size")
+    avail_h=$(human_bytes "$avail")
+    card_row "$width" "$(printf '%s %-*s %s %s%3d%%%s  %s%9s / %-9s%s  %s%9s free%s' \
+      "$g" "$path_w" "$mnt_disp" "$BAR_OUT" "$c" "$pct" "$N" \
+      "$HI" "$used_h" "$size_h" "$N" "$D" "$avail_h" "$N")" "$BRD"
+    if [ "$pct" -ge "$DISK_WARN" ]; then
+      largest_directories_card "$width" "$mnt"
+    fi
+  done
+
+  card_end "$width" "$BRD"
+  emit_card "$margin"
+}
+
+render_btrfs_card() {
+  local width=$1 margin=$2
+  [ "$BTRFS_PRESENT" -eq 1 ] || return 0
+
+  local trim_meta="trim —"
+  if [ -n "$BTRFS_TRIM_DAYS" ]; then
+    local tc=$G
+    if [ -n "$BTRFS_TRIM_RES" ] && [ "$BTRFS_TRIM_RES" != "success" ]; then tc=$R
+    elif [ "$BTRFS_TRIM_DAYS" -gt 10 ]; then tc=$Y; fi
+    trim_meta="trim ${tc}${BTRFS_TRIM_DAYS}d${N}"
+  fi
+  card_begin "$width" "$IC_BTRFS" "Btrfs Health" "${trim_meta}" "$BRD"
+
+  local path_w=16 bar_w=16 explain=0 entry
+  [ "$width" -lt 88 ] && { path_w=10; bar_w=10; }
+  local mnt label used_pct state pct size unallocated free sd sr errs g pc ec
+  for entry in "${BTRFS_INFO[@]}"; do
+    IFS=$SEP read -r mnt label used_pct state pct size unallocated free sd sr errs <<<"$entry"
+    case "$state" in
+      critical) g=$ER; pc=$R ;;
+      warn|capacity|unknown) g=$WA; pc=$Y ;;
+      *) g=$OK; pc=$G ;;
+    esac
+    if [ "$errs" = unknown ]; then ec=$Y; [ "$g" = "$OK" ] && g=$WA
+    elif [ "$errs" != 0 ]; then ec=$R; g=$ER
+    else ec=$G; fi
+
+    # Unallocated meter: higher is healthier, so invert color logic.
+    local unalloc_bar=""
+    if [ "$state" = unknown ]; then
+      repeat_str "$BAR_EMPTY" "$bar_w"
+      unalloc_bar="${TRK}${REP_OUT}${N}"
+    else
+      local filled=$(( (pct * bar_w + 50) / 100 ))
+      [ "$pct" -gt 0 ] && [ "$filled" -eq 0 ] && filled=1
+      [ "$filled" -gt "$bar_w" ] && filled=$bar_w
+      local empty=$(( bar_w - filled )) f_s e_s
+      repeat_str "$BAR_FULL" "$filled"; f_s=$REP_OUT
+      repeat_str "$BAR_EMPTY" "$empty"; e_s=$REP_OUT
+      unalloc_bar="${pc}${f_s}${TRK}${e_s}${N}"
+    fi
+
+    local scrub_disp="${D}   —${N}"
+    if [ -n "$sd" ]; then
+      local sc=$G
+      [ -n "$sr" ] && [ "$sr" != "success" ] && sc=$R
+      [ "$sd" -gt 40 ] && [ "$sc" = "$G" ] && sc=$Y
+      scrub_disp=$(printf '%s%3sd%s' "$sc" "$sd" "$N")
+    fi
+
+    local mnt_disp=$mnt unalloc_tag
+    [ "${#mnt_disp}" -gt "$path_w" ] && mnt_disp="${mnt_disp:0:$((path_w - 1))}${ELLIP}"
+    unalloc_tag="($(human_bytes "$unallocated"))"
+    card_row "$width" "$(printf '%s %-*s %sused%s %3s%%   %sunalloc%s %s %s%3s%%%s %s%-10s%s   %sscrub%s %s   %sI/O err%s %s%s%s' \
+      "$g" "$path_w" "$mnt_disp" "$D" "$N" "$used_pct" \
+      "$D" "$N" "$unalloc_bar" "$pc" "$pct" "$N" "$D" "$unalloc_tag" "$N" \
+      "$D" "$N" "$scrub_disp" "$D" "$N" "$ec" "$errs" "$N")" "$BRD"
+
+    case "$state" in
+      capacity)
+        card_wrap_item "$width" "    " \
+          "Low unallocated device space is a consequence of filesystem capacity pressure." \
+          "    " "$BRD"
+        card_wrap_item "$width" "    " \
+          "Delete or move data first; balancing does not create free space." \
+          "    " "$BRD" ;;
+      critical|warn)
+        explain=1
+        card_wrap_item "$width" "    " \
+          "Low unallocated device space despite ordinary free space suggests sparse chunks." \
+          "    " "$BRD"
+        card_wrap_item "$width" "    " \
+          "Inspect chunk usage before considering a targeted balance." \
+          "    " "$BRD"
+        card_row "$width" "    ${D}Inspect:  sudo btrfs filesystem usage ${mnt}${N}" "$BRD"
+        card_row "$width" "    ${D}Reclaim:  sudo btrfs balance start -dusage=50 ${mnt}${N}" "$BRD" ;;
+      unknown)
+        card_row "$width" "    ${Y}Allocation details could not be read.${N}" "$BRD" ;;
+    esac
+    [ "$errs" != 0 ] && [ "$errs" != unknown ] \
+      && card_row "$width" "    ${R}Nonzero device error counters require investigation.${N}" "$BRD"
+    [ "$errs" = unknown ] \
+      && card_row "$width" "    ${Y}Device error counters could not be read.${N}" "$BRD"
+  done
+
+  if [ "$explain" -eq 1 ]; then
+    card_wrap_item "$width" "  ${D}" \
+      "\"Unallocated\" is raw device space not yet assigned to any chunk. Below 15% is a warning, below 8% is critical." \
+      "  ${D}" "$BRD"
+  fi
+
+  card_end "$width" "$BRD"
+  emit_card "$margin"
+}
+
+build_services_card() {
+  local w=$1
+  local meta="${D}disabled${N}"
+  if [ "$SERVICES_ENABLED" = 1 ]; then
+    if [ "$SERVICES_TOTAL" -eq 0 ] && [ "$SERVICES_UNKNOWN" = 0 ]; then
+      meta="${D}none installed${N}"
+    else
+      meta="${G}${SERVICES_ACTIVE}${N}${D}/${SERVICES_TOTAL} active${N}"
+    fi
+  fi
+  card_begin "$w" "$IC_SVC" "Services" "$meta" "$BRD"
+
+  if [ "$SERVICES_ENABLED" != 1 ]; then
+    card_row "$w" "${D}Service checks disabled (--no-services).${N}" "$BRD"
+    card_end "$w" "$BRD"
+    return
+  fi
+
+  if [ ${#SERVICE_INFO[@]} -eq 0 ]; then
+    card_wrap_item "$w" "${OK} " \
+      "None of the configured services are installed on this host — nothing to check." \
+      "  " "$BRD"
+    card_row "$w" "${D}Use --service LABEL:SCOPE:UNIT or --no-services.${N}" "$BRD"
+    card_end "$w" "$BRD"
+    return
+  fi
+
+  local entry label sev status note scope unit g status_pad scope_tag
+  for entry in "${SERVICE_INFO[@]}"; do
+    IFS=$SEP read -r label sev status note scope unit <<<"$entry"
+    g=$(glyph_for "$sev")
+    vfit_set "$status" 7
+    status_pad=$FIT_OUT
+    scope_tag=$scope
+    [ "$scope" = system ] && scope_tag=sys
+    card_row "$w" "$(printf '%s %s%-11s%s %s %s%s (%s)%s' \
+      "$g" "$LBL" "$label" "$N" "$status_pad" "$D" "$unit" "$scope_tag" "$N")" "$BRD"
+  done
+  if [ "$SERVICES_UNKNOWN" = 1 ]; then
+    card_wrap_item "$w" "  ${D}" \
+      "State unreadable for one or more units. Inspect with: systemctl [--user] status <unit>" \
+      "  ${D}" "$BRD"
+  fi
+  card_end "$w" "$BRD"
+}
+
+build_jobs_protection_card() {
+  local w=$1
+  local meta="${D}${JOBS_TIMERS} user timers${N}"
+  card_begin "$w" "$IC_JOBS" "Jobs & Protection" "$meta" "$BRD"
+
+  # Scheduled timers
+  local entry label unit status last next note g status_pad
+  for entry in ${TIMER_INFO[@]+"${TIMER_INFO[@]}"}; do
+    IFS=$SEP read -r label unit status last next note g _ _ <<<"$entry"
+    vfit_set "$status" 6
+    status_pad=$FIT_OUT
+    card_row "$w" "$(printf '%s %s%-9s%s %s %-15s %slast %-7s next %s%s' \
+      "${g:-$OK}" "$LBL" "$label" "$N" "$status_pad" "${unit:0:15}" "$D" "$last" "$next" "$N")" "$BRD"
+  done
+
+  # Snapshots (Limine/Snapper or Timeshift/GRUB)
+  if [ "$SNAP_ENABLED" -eq 1 ]; then
+    local age_disp=${SNAP_AGE_STR:-${SNAP_AGE_H}h}
+    local snap_tag=""
+    [ "$SNAP_BACKEND" = limine ] && snap_tag=" ${D}(limine)${N}"
+    case "$SNAP_STATUS" in
+      missing-cfg)
+        card_wrap_item "$w" "${WA} ${LBL}snapshot ${N} " \
+          "$SNAP_SOURCE is missing or not readable by this user." \
+          "            " "$BRD"
+        card_wrap_item "$w" "            ${D}" \
+          "Check limine-snapper-sync / grub-btrfsd, or pass --limine-conf / --grub-btrfs-cfg." \
+          "            ${D}" "$BRD" ;;
+      none)
+        card_row "$w" "${ER} ${LBL}snapshot ${N} No snapshots listed in ${SNAP_SOURCE}." "$BRD" ;;
+      stale)
+        card_row "$w" "${ER} ${LBL}snapshot ${N} ${SNAP_NEWEST} ${R}${age_disp} old${N} ${D}${SNAP_COUNT}/${SNAPSHOT_MAX}${N}${snap_tag}" "$BRD" ;;
+      late)
+        card_row "$w" "${WA} ${LBL}snapshot ${N} ${SNAP_NEWEST} ${Y}${age_disp} old${N} ${D}${SNAP_COUNT}/${SNAPSHOT_MAX}${N}${snap_tag}" "$BRD" ;;
+      ok)
+        local sc=$G; [ "$SNAP_COUNT" -gt "$SNAPSHOT_MAX" ] && sc=$Y
+        card_row "$w" "${OK} ${LBL}snapshot ${N} ${SNAP_NEWEST} ${G}${age_disp} ago${N} ${sc}${SNAP_COUNT}/${SNAPSHOT_MAX}${N}${snap_tag}" "$BRD" ;;
+    esac
+  fi
+
+  # Systemd jobs summary line
+  local jg; jg=$(glyph_for "$JOBS_SEV")
+  local ft=$(( JOBS_FAILED_U + JOBS_FAILED_S )) rt=$(( JOBS_RETAINED_U + JOBS_RETAINED_S ))
+  local jline="${HI}${JOBS_TIMERS}${N} timers  "
+  if [ "$ft" -gt 0 ]; then
+    jline+="${R}${ft} failed${N} ${D}(${JOBS_FAILED_U}u/${JOBS_FAILED_S}s)${N}"
+  else
+    jline+="${G}0 failed units${N}"
+  fi
+  [ "$rt" -gt 0 ] && jline+="  ${Y}${rt} retained${N} ${D}(${JOBS_RETAINED_U}u/${JOBS_RETAINED_S}s)${N}"
+  [ "$JOBS_UNKNOWN" = 1 ] && jline+="  ${Y}state unknown${N}"
+  card_row "$w" "${jg} ${LBL}systemd  ${N} ${jline}" "$BRD"
+
+  card_end "$w" "$BRD"
+}
+
+build_top_procs_card() {
+  local w=$1
+  card_begin "$w" "$IC_PROC" "Top Processes" "${D}CPU & RAM${N}" "$BRD"
+
+  local inner=$(( w - 4 ))
+  local name_w=$(( (inner - 26) / 2 ))
+  [ "$name_w" -lt 7 ] && name_w=7
+  [ "$name_w" -gt 16 ] && name_w=16
+
+  local cpu_list mem_list c_lines=() m_lines=() pval comm rss_kb i
+  cpu_list=$(probe 3 ps -eo pcpu=,comm= --sort=-pcpu 2>/dev/null | awk 'NR <= 4 && NF >= 2 {print $1, $2}')
+  mem_list=$(probe 3 ps -eo rss=,comm= --sort=-rss 2>/dev/null | awk 'NR <= 4 && NF >= 2 {print $1, $2}')
+  while read -r pval comm; do
+    [ -n "$comm" ] || continue
+    c_lines+=("$(printf '%s%6s%%%s %-*s' "$ACC" "$pval" "$N" "$name_w" "${comm:0:$name_w}")")
+  done <<<"$cpu_list"
+  while read -r rss_kb comm; do
+    [ -n "$comm" ] || continue
+    is_uint "$rss_kb" || continue
+    m_lines+=("$(printf '%s%7s%s %-*s' "$HI" "$(human_bytes $(( rss_kb * 1024 )))" "$N" "$name_w" "${comm:0:$name_w}")")
+  done <<<"$mem_list"
+
+  if [ ${#c_lines[@]} -eq 0 ] && [ ${#m_lines[@]} -eq 0 ]; then
+    card_row "$w" "${D}Process breakdown unavailable.${N}" "$BRD"
+    card_end "$w" "$BRD"
+    return
+  fi
+
+  local rows=${#c_lines[@]}
+  [ ${#m_lines[@]} -gt "$rows" ] && rows=${#m_lines[@]}
+  for (( i = 0; i < rows; i++ )); do
+    local cl=${c_lines[$i]:-""} ml=${m_lines[$i]:-""}
+    local tag_c="   " tag_m="   "
+    [ "$i" -eq 0 ] && { tag_c="${LBL}CPU${N}"; tag_m="${LBL}MEM${N}"; }
+    card_row "$w" "${tag_c} ${cl} ${BRD}${B_V}${N} ${tag_m} ${ml}" "$BRD"
+  done
+  card_end "$w" "$BRD"
+}
+
+# ---------- Units & Fault Diagnostics card ----------
 declare -A DETAIL_SEEN=()
 detail_count=0
 detail_failed_count=0
 detail_retained_count=0
 
-detail_unit() {
-  local scope=$1 unit=$2 source=$3 kind=${4:-failed}
+append_detail_unit_to_card() {
+  local w=$1 scope=$2 unit=$3 source=$4 kind=${5:-failed}
   local props description result state since code status line logs header_color=$R recovery
   local recovered_unit recovered_active recovered_sub recovered_result
   local -a ctl journal
@@ -695,7 +2544,7 @@ detail_unit() {
     journal=(journalctl -u "$unit")
   fi
 
-  props=$("${ctl[@]}" show "$unit" \
+  props=$(probe 5 "${ctl[@]}" show "$unit" \
     -p Description -p Result -p ActiveState -p SubState \
     -p StateChangeTimestamp -p ExecMainCode -p ExecMainStatus 2>/dev/null)
   description=$(awk -F= '$1=="Description"{sub(/^[^=]*=/, ""); print; exit}' <<<"$props")
@@ -707,719 +2556,215 @@ detail_unit() {
 
   local glyph=$ER
   [ "$kind" = retained ] && glyph=$WA
-  printf '%s%s %s%s%s %s[%s · %s]%s\n' "$M" "$glyph" "$header_color" "$unit" "$N" "$D" "$scope" "$source" "$N"
-  [ -n "$description" ] && printf '%s%s\n' "$IND" "$description"
-  printf '%sstate %s%s%s · result %s%s%s' \
-    "$IND" "$Y" "${state:-unknown}" "$N" "$R" "${result:-unknown}" "$N"
-  [ -n "$code$status" ] && printf ' · exit %s/%s' "${code:-?}" "${status:-?}"
-  [ -n "$since" ] && printf ' · since %s' "$since"
-  printf '\n'
+  card_row "$w" "${glyph} ${header_color}${unit}${N} ${D}[${scope} · ${source}]${N}" "$BRD"
+  [ -n "$description" ] && card_row "$w" "  ${description}" "$BRD"
+  local meta_line="  state ${Y}${state:-unknown}${N} · result ${R}${result:-unknown}${N}"
+  [ -n "$code$status" ] && meta_line+=" · exit ${code:-?}/${status:-?}"
+  [ -n "$since" ] && meta_line+=" · since ${since}"
+  card_row "$w" "$meta_line" "$BRD"
 
   if [ "$kind" = retained ] && recovery=$(recovered_automount "$scope" "$unit"); then
     IFS=$'\t' read -r recovered_unit recovered_active recovered_sub recovered_result <<<"$recovery"
-    printf '%s%sRecovered:%s %s is %s/%s with result %s.\n' \
-      "$IND" "$G" "$N" "$recovered_unit" "$recovered_active" "$recovered_sub" "$recovered_result"
-    printf '%sThe resource is available; systemd is retaining the earlier automount failure.\n' "$IND"
+    card_wrap_item "$w" "  ${G}Recovered:${N} " \
+      "${recovered_unit} is ${recovered_active}/${recovered_sub} with result ${recovered_result}. The resource is available; systemd is retaining the earlier automount failure." \
+      "  " "$BRD"
   fi
 
   logs=$({
-    # Preserve high-signal resource errors even when later shutdown noise would
-    # otherwise push the original cause out of the short excerpt.
-    "${journal[@]}" -n 160 --no-pager -o cat 2>/dev/null \
+    probe 5 "${journal[@]}" -n 160 --no-pager -o cat 2>/dev/null \
       | grep -Eai 'quota|no space|read-only file system|out of memory' | tail -n 2
-    "${journal[@]}" -n 120 --no-pager -o cat 2>/dev/null \
+    probe 5 "${journal[@]}" -n 120 --no-pager -o cat 2>/dev/null \
       | grep -Eai 'error|fail|quota|assert|core|abrt|segmentation|killed|status=' | tail -n 3
   } | awk 'NF && !seen[$0]++' | cut -c1-240)
   if [ -z "$logs" ]; then
-    logs=$("${journal[@]}" -n 3 --no-pager -o cat 2>/dev/null \
-      | awk 'NF' | cut -c1-240)
+    logs=$(probe 5 "${journal[@]}" -n 3 --no-pager -o cat 2>/dev/null | awk 'NF' | cut -c1-240)
   fi
   while IFS= read -r line; do
-    [ -n "$line" ] && printf '%s%s%s%s\n' "$IND" "$D" "$line" "$N"
+    [ -n "$line" ] && card_wrap_item "$w" "  ${D}" "$line" "  ${D}" "$BRD"
   done <<<"$logs"
-  printf '\n'
 }
 
-failed_unit_details() {
-  local scope=$1 unit recovery
-  while read -r unit; do
-    if recovery=$(recovered_automount "$scope" "$unit"); then
-      detail_unit "$scope" "$unit" "retained failed state" retained
-    else
-      detail_unit "$scope" "$unit" "failed unit"
-    fi
-  done < <(list_failed_units "$scope")
-}
+build_diagnostics_card() {
+  local w=$1
+  local border_c=$BRD
+  [ "$JOBS_SEV" -eq 2 ] && border_c=$R
+  [ "$JOBS_SEV" -eq 1 ] && border_c=$Y
+  card_begin "$w" "$IC_UNIT" "Units & Diagnostics" "" "$border_c"
 
-timer_failure_details() {
-  local service result
+  local scope unit recovery service result
+  for scope in user system; do
+    while read -r unit; do
+      [ -n "$unit" ] || continue
+      if recovery=$(recovered_automount "$scope" "$unit"); then
+        append_detail_unit_to_card "$w" "$scope" "$unit" "retained failed state" retained
+      else
+        append_detail_unit_to_card "$w" "$scope" "$unit" "failed unit"
+      fi
+    done < <(list_failed_units "$scope")
+  done
   while read -r service; do
     [ -n "$service" ] || continue
-    result=$(systemctl --user show "$service" -p Result --value 2>/dev/null)
-    [ -z "$result" ] || [ "$result" = success ] || detail_unit user "$service" "timer job"
-  done < <(systemctl --user list-timers --all --no-legend 2>/dev/null | awk '{print $NF}')
-}
+    result=$(probe 5 systemctl --user show "$service" -p Result --value 2>/dev/null)
+    [ -z "$result" ] || [ "$result" = success ] || append_detail_unit_to_card "$w" user "$service" "timer job"
+  done < <(probe 5 systemctl --user list-timers --all --no-legend 2>/dev/null | awk '{print $NF}')
 
-# ---------- popup details: layout helpers ----------
-M='  '                 # left margin: keeps text off the popup border
-IND="$M  "             # indented continuation lines under an item
-RULE_W=76              # section header rule width (popup is at most 110 cols)
-
-section() {
-  local title=$1 fill
-  fill=$(( RULE_W - ${#title} - 1 ))
-  [ "$fill" -lt 4 ] && fill=4
-  printf '\n%s%s%s%s %s' "$M" "$B" "$title" "$N" "$D"
-  printf '─%.0s' $(seq 1 "$fill")
-  printf '%s\n\n' "$N"
-}
-# item GLYPH TEXT: one bullet line at the margin
-item() { printf '%s%s %s\n' "$M" "$1" "$2"; }
-# sub TEXT: continuation line under an item
-sub() { printf '%s%s\n' "$IND" "$1"; }
-# hint TEXT: dim explanatory continuation line
-hint() { printf '%s%s%s%s\n' "$IND" "$D" "$1" "$N"; }
-
-glyph_for() { case "$1" in 2) printf '%s' "$ER" ;; 1) printf '%s' "$WA" ;; *) printf '%s' "$OK" ;; esac; }
-
-# The summary at the top of the popup: exactly the problems that produced the
-# dashboard verdict, worst first, tagged with the row they came from.
-flagged_summary() {
-  local crit=0 warn=0 entry lvl sect msg verdict
-  for entry in ${FINDINGS[@]+"${FINDINGS[@]}"}; do
-    IFS=$'\t' read -r lvl _ _ <<<"$entry"
-    [ "$lvl" -eq 2 ] && crit=$((crit + 1)) || warn=$((warn + 1))
-  done
-  case $worst in
-    0) verdict="${G}●${N} ${G}all systems healthy${N}" ;;
-    1) verdict="${Y}●${N} ${Y}attention needed${N}" ;;
-    *) verdict="${R}●${N} ${R}problems detected${N}" ;;
-  esac
-  printf '\n%s%s%s%s %s·%s %s' "$M" "$B" "$TITLE" "$N" "$D" "$N" "$verdict"
-  if [ "$worst" -gt 0 ]; then
-    printf ' %s·%s ' "$D" "$N"
-    [ "$crit" -gt 0 ] && printf '%s%s critical%s' "$R" "$crit" "$N"
-    [ "$crit" -gt 0 ] && [ "$warn" -gt 0 ] && printf ', '
-    [ "$warn" -gt 0 ] && printf '%s%s warning%s%s' "$Y" "$warn" "$([ "$warn" -eq 1 ] || printf s)" "$N"
-  fi
-  printf '\n'
-
-  section "Flagged"
-  if [ ${#FINDINGS[@]} -eq 0 ]; then
-    item "$OK" "Nothing is flagged — every check passed."
-    return
-  fi
-  for lvl in 2 1; do
-    for entry in ${FINDINGS[@]+"${FINDINGS[@]}"}; do
-      IFS=$'\t' read -r l sect msg <<<"$entry"
-      [ "$l" -eq "$lvl" ] || continue
-      printf '%s%s %s%-9s%s %s\n' "$M" "$(glyph_for "$lvl")" "$LBL" "$sect" "$N" "$msg"
-    done
-  done
-  printf '\n'
-  hint "$ER critical raises the verdict to \"problems detected\"; $WA warning raises it to \"attention needed\"."
-  hint "Each entry names the dashboard row it came from. Sections below give the underlying facts."
-}
-
-unit_details() {
-  section "Units and timer jobs"
-  failed_unit_details user
-  failed_unit_details system
-  timer_failure_details
   if [ "$detail_count" -eq 0 ]; then
-    item "$OK" "No failed user/system units or unsuccessful timer jobs."
+    card_wrap_item "$w" "${OK} " "No failed user/system units or unsuccessful timer jobs." "  " "$border_c"
   else
-    [ "$detail_retained_count" -gt 0 ] && hint "Retained states are read-only here; reset them only after confirming recovery."
-    [ "$detail_failed_count" -gt 0 ] && hint "Failed states stay visible until the unit succeeds or is reset."
+    [ "$detail_retained_count" -gt 0 ] && card_wrap_item "$w" "  ${D}" "Retained states are read-only here; reset only after confirming recovery." "  ${D}" "$border_c"
+    [ "$detail_failed_count" -gt 0 ] && card_wrap_item "$w" "  ${D}" "Failed states stay visible until the unit succeeds or is reset." "  ${D}" "$border_c"
   fi
-}
 
-system_details() {
-  local entry pid comm ppid pcomm kind k stray=0 benign=0 g
-  section "System"
-  for entry in ${ZOMBIES[@]+"${ZOMBIES[@]}"}; do
-    IFS=$'\t' read -r _ _ _ _ kind <<<"$entry"
-    [ "$kind" = stray ] && stray=$((stray + 1)) || benign=$((benign + 1))
-  done
-  if [ "$stray" -gt 10 ]; then g=$ER; elif [ "$stray" -gt 0 ]; then g=$WA; else g=$OK; fi
-  local zword="zombie processes"; [ "$stray" -eq 1 ] && zword="zombie process"
-  local mem_word="memory ${SYS_MEM}% in use" swap_word="" up_word="" mem_glyph=$g
-  local mem_c=$G swap_c=$G
-  if ! is_uint "$SYS_MEM"; then
-    mem_word="${Y}memory could not be read${N}"
-    mem_glyph=$WA
-  elif [ "$SYS_MEM" -ge "$MEM_CRIT" ]; then mem_c=$R; mem_glyph=$ER
-  elif [ "$SYS_MEM" -ge "$MEM_WARN" ]; then mem_c=$Y; mem_glyph=$WA; fi
-  if is_uint "$SYS_SWAP"; then
-    [ "$SYS_SWAP" -ge "$SWAP_WARN" ] && swap_c=$Y
-    swap_word=" ${D}·${N} ${swap_c}swap ${SYS_SWAP}%${N}"
-  fi
-  case "$UPDATES_STATE" in
-    "") ;;
-    unknown) up_word=" ${D}·${N} ${Y}updates unknown${N}" ;;
-    0) up_word=" ${D}·${N} ${G}up to date${N}" ;;
-    *) up_word=" ${D}·${N} ${D}${UPDATES_STATE} updates${N}" ;;
-  esac
-  [ "$mem_glyph" = "$ER" ] && g=$ER
-  [ "$mem_glyph" = "$WA" ] && [ "$g" = "$OK" ] && g=$WA
-  item "$g" "load ${SYS_LOAD} on ${SYS_CORES} cores ${D}·${N} ${mem_c}${mem_word}${N}${swap_word}${up_word} ${D}·${N} $stray $zword ${D}($benign ignored as benign)${N}"
+  # Zombie breakdown inside Diagnostics when any zombies exist
   if [ ${#ZOMBIES[@]} -gt 0 ]; then
-    printf '\n'
+    local entry pid comm ppid pcomm kind k
     for kind in stray benign; do
-      for entry in ${ZOMBIES[@]+"${ZOMBIES[@]}"}; do
+      for entry in "${ZOMBIES[@]}"; do
         IFS=$'\t' read -r pid comm ppid pcomm k <<<"$entry"
         [ "$k" = "$kind" ] || continue
         if [ "$kind" = stray ]; then
-          item "$WA" "$comm ${D}(pid $pid)${N} — parent $pcomm ${D}(pid $ppid)${N}"
+          card_wrap_item "$w" "${WA} " "zombie ${comm} (pid ${pid}) — parent ${pcomm} (pid ${ppid})" "  " "$border_c"
         else
-          item "${D}·${N}" "${D}$comm (pid $pid) — parent $pcomm (pid $ppid) — benign, ignored${N}"
+          card_wrap_item "$w" "${D}· " "zombie ${comm} (pid ${pid}) — parent ${pcomm} (pid ${ppid}) — benign" "  ${D}" "$border_c"
         fi
       done
     done
+    if [ "$ZOMBIE_STRAY" -gt 0 ]; then
+      card_wrap_item "$w" "  ${D}" "Restart parent to reap, or pass --benign-zombie NAME." "  ${D}" "$border_c"
+    fi
   fi
-  if [ "$stray" -gt 0 ]; then
-    printf '\n'
-    hint "A zombie has already exited; it lingers only because its parent has not reaped it."
-    hint "Restart or stop the parent process to clear it, or ignore it if the parent is short-lived."
-    hint "Use --benign-zombie NAME to silence a process name that always leaves harmless zombies."
-  fi
-  if is_uint "$SYS_MEM" && { [ "$SYS_MEM" -ge "$MEM_WARN" ] || { is_uint "$SYS_SWAP" && [ "$SYS_SWAP" -ge "$SWAP_WARN" ]; }; }; then
-    printf '\n'
-    hint "High memory pressure means the kernel is reclaiming cache aggressively; the next step is a swap storm."
-    hint "Find the largest consumers with:  ps -eo rss,comm --sort=-rss | head"
-    hint "Swap is a slow safety net, not capacity: a full swap is a reason to add RAM or stop the workload."
-  fi
-  if [ "$UPDATES_STATE" = unknown ]; then
-    printf '\n'
-    hint "checkupdates was requested but returned no usable list — check the network, or install pacman-contrib."
-  elif is_uint "$UPDATES_STATE" && [ "$UPDATES_STATE" -gt 0 ]; then
-    printf '\n'
-    hint "Pending updates are informational unless --updates-warn N is set. Review them with: checkupdates"
-  fi
+
+  card_end "$w" "$border_c"
 }
 
-# Services are the one place where absence must stay silent: an uninstalled
-# unit, or one the host masked on purpose, is not a finding.
-services_details() {
-  [ "$SERVICES_ENABLED" = 1 ] || return 0
-  local entry label sev status note g shown=0
-  section "Services"
-  for entry in ${SERVICE_INFO[@]+"${SERVICE_INFO[@]}"}; do
-    IFS=$SEP read -r label sev status note <<<"$entry"
-    shown=$((shown + 1))
-    case "$sev" in
-      2) g=$ER ;;
-      1) g=$WA ;;
-      *) g=$OK ;;
+render_settings_card() {
+  local width=$1 margin=$2
+  local meta=""
+  if [ -n "$SET_POWER_PROFILE" ]; then
+    local pc=$G
+    case "$SET_POWER_PROFILE" in
+      performance) pc=$Y ;;
+      power-saver) pc=$ACC ;;
     esac
-    printf '%s%s %s%-10s%s %s %s·%s %s\n' "$M" "$g" "$LBL" "$label" "$N" "$status" "$D" "$N" "$note"
-  done
-  if [ "$shown" -eq 0 ]; then
-    item "$OK" "None of the configured services are installed on this host — nothing to check."
-    hint "The service row is optional: pass --service LABEL:SCOPE:UNIT to check your own units,"
-    hint "or --no-services to drop the row entirely."
-    return 0
+    meta="${D}profile:${N} ${pc}${SET_POWER_PROFILE}${N}"
   fi
-  if [ "$SERVICES_UNKNOWN" = 1 ]; then
-    printf '\n'
-    hint "A service whose state could not be read is reported as unknown, never as healthy."
-    hint "Inspect it with:  systemctl [--user] status <unit>"
+  card_begin "$width" "$IC_TUNE" "System Settings" "$meta" "$BRD"
+
+  # Build left column (CPU/GPU/Kernel tuning) and right column (Sleep/Idle/Policy)
+  local l_rows=() r_rows=()
+  local gov_str="${SET_CPU_GOV:-n/a}"
+  [ -n "$SET_CPU_EPP" ] && gov_str+=" ${D}·${N} ${ACC}${SET_CPU_EPP}${N}"
+  local drv_meta=""
+  [ -n "$SET_CPU_DRV" ] && drv_meta="$SET_CPU_DRV"
+  [ -n "$SET_CPU_BOOST" ] && drv_meta+="${drv_meta:+, }boost ${SET_CPU_BOOST}"
+  [ -n "$drv_meta" ] && gov_str+=" ${D}(${drv_meta})${N}"
+  l_rows+=("$(printf '%s%-9s%s %s' "$LBL" "Governor" "$N" "$gov_str")")
+
+  if [ -n "$SET_GPU" ]; then
+    l_rows+=("$(printf '%s%-9s%s %s%s%s' "$LBL" "GPU" "$N" "$HI" "$SET_GPU" "$N")")
   fi
-}
 
-snapshot_details() {
-  local spec want=0
-  for spec in ${LEFT_SPEC[@]+"${LEFT_SPEC[@]}"}; do [ "$spec" = snapshots ] && want=1; done
-  [ "$want" -eq 1 ] || return 0
-  section "Timeshift snapshots"
-  case "$SNAP_STATUS" in
-    missing-cfg)
-      item "$WA" "$GRUB_BTRFS_CFG is missing or not readable by this user."
-      hint "grub-btrfsd rewrites this file after every timeshift snapshot, so it doubles as proof that"
-      hint "both timeshift and grub-btrfsd are working. Without it, snapshot age cannot be verified."
-      hint "If it never existed: install/enable grub-btrfs (grub-btrfsd.service). If it exists: check read"
-      hint "permission on /boot/grub, or point --grub-btrfs-cfg at the right path." ;;
-    none)
-      item "$ER" "No timeshift snapshots are listed in $GRUB_BTRFS_CFG."
-      hint "Timeshift has not created a btrfs snapshot that grub-btrfsd picked up. Check timeshift's schedule." ;;
-    stale)
-      item "$ER" "Newest snapshot ${SNAP_NEWEST} is ${SNAP_AGE_H}h old ${D}(expected within 24h)${N} · ${SNAP_COUNT} kept ${D}(limit ${SNAPSHOT_MAX})${N}" ;;
-    late)
-      item "$WA" "Newest snapshot ${SNAP_NEWEST} is ${SNAP_AGE_H}h old ${D}(expected within 3h)${N} · ${SNAP_COUNT} kept ${D}(limit ${SNAPSHOT_MAX})${N}" ;;
-    ok)
-      item "$OK" "Newest snapshot ${SNAP_NEWEST} is ${SNAP_AGE_H}h old · ${SNAP_COUNT} kept ${D}(limit ${SNAPSHOT_MAX})${N}" ;;
-    *)
-      item "$WA" "Snapshot state was not evaluated." ;;
-  esac
-  [ "$SNAP_COUNT" -gt "$SNAPSHOT_MAX" ] \
-    && hint "More snapshots than the configured limit are kept — timeshift pruning may not be running."
-}
+  local tune_str=""
+  [ -n "$SET_SWAPPINESS" ] && tune_str="swappiness ${HI}${SET_SWAPPINESS}${N}"
+  [ -n "$SET_ZRAM" ] && tune_str+="${tune_str:+  ${D}·${N}  }zram ${HI}${SET_ZRAM}${N}"
+  [ -n "$SET_IO_SCHED" ] && tune_str+="${tune_str:+  ${D}·${N}  }sched ${HI}${SET_IO_SCHED}${N}"
+  [ -n "$tune_str" ] && l_rows+=("$(printf '%s%-9s%s %s' "$LBL" "Kernel" "$N" "$tune_str")")
 
-timer_details() {
-  [ ${#TIMER_INFO[@]} -gt 0 ] || return 0
-  local entry label unit status last next note g
-  section "Scheduled jobs"
-  for entry in ${TIMER_INFO[@]+"${TIMER_INFO[@]}"}; do
-    IFS=$SEP read -r label unit status last next note g <<<"$entry"
-    printf '%s%s %s%-9s%s %s %s·%s %s %s·%s last %s %s·%s next %s%s\n' \
-      "$M" "${g:-$OK}" "$LBL" "$label" "$N" "$unit" "$D" "$N" "$status" "$D" "$N" "$last" \
-      "$D" "$N" "$next" "${note:+ ${D}($note)${N}}"
-  done
-}
+  r_rows+=("$(printf '%s%-8s%s %s%s%s' "$LBL" "Sleep" "$N" "$HI" "${SET_SLEEP_MODE:-n/a}" "$N")")
+  local idle_str=""
+  [ -n "$SET_IDLE_STATE" ] && idle_str="${HI}${SET_IDLE_STATE}${N}"
+  [ -n "$SET_INHIBIT_BLOCKS" ] && idle_str+="${idle_str:+  ${D}·${N}  }${D}${SET_INHIBIT_BLOCKS}${N}"
+  r_rows+=("$(printf '%s%-8s%s %s' "$LBL" "Idle" "$N" "${idle_str:-${D}n/a${N}}")")
+  r_rows+=("$(printf '%s%-8s%s %s%s%s' "$LBL" "Policy" "$N" "$D" "${SET_LOGIND_POLICY:-systemd defaults}" "$N")")
 
-details_main() {
-  # Replay the dashboard checks silently so FINDINGS and the per-section
-  # facts are populated exactly as the verdict saw them.
-  local spec t_label t_unit t_stale t_name
-  for spec in ${LEFT_SPEC[@]+"${LEFT_SPEC[@]}"}; do
-    case "$spec" in
-      timer:*)
-        IFS=: read -r _ t_label t_unit t_stale t_name <<<"$spec"
-        timer_line "$t_label" "$t_unit" "$t_stale" "${t_name-}" >/dev/null ;;
-      snapshots) snapshot_line >/dev/null ;;
-    esac
-  done
-  system_line    >/dev/null
-  services_line  >/dev/null
-  jobs_line      >/dev/null
-  storage_line   >/dev/null
-  btrfs_line     >/dev/null
-
-  flagged_summary
-  unit_details
-  services_details
-  system_details
-  snapshot_details
-  timer_details
-  storage_details
-  btrfs_details
-  printf '\n'
-}
-
-# ---------- right column: storage (real filesystems, exclusions applied) ----------
-storage_records() {
-  local dev size used avail pct mnt seen="" skip ex
-  while read -r dev size used avail pct mnt; do
-    case "$dev" in /dev/*) ;; *) continue ;; esac
-    skip=0
-    for ex in ${EXCLUDE_MOUNTS[@]+"${EXCLUDE_MOUNTS[@]}"}; do
-      case "$mnt" in "$ex"*) skip=1; break ;; esac
+  local inner=$(( width - 4 )) i
+  if [ "$width" -ge 86 ]; then
+    local lw=$(( (inner - 3) * 63 / 100 ))
+    local rw=$(( inner - 3 - lw ))
+    local rows=${#l_rows[@]}
+    [ ${#r_rows[@]} -gt "$rows" ] && rows=${#r_rows[@]}
+    for (( i = 0; i < rows; i++ )); do
+      local lv=${l_rows[$i]:-""} rv=${r_rows[$i]:-""}
+      vfit_set "$lv" "$lw"; local lpad=$FIT_OUT
+      vfit_set "$rv" "$rw"; local rpad=$FIT_OUT
+      card_row "$width" "${lpad} ${BRD}${B_V}${N} ${rpad}" "$BRD"
     done
-    [ "$skip" = 1 ] && continue
-    case " $seen " in *" $dev "*) continue ;; esac   # dedupe subvol mounts
-    seen="$seen $dev"
-    pct=${pct%\%}
-    is_uint "$pct" || continue
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$dev" "$size" "$used" "$avail" "$pct" "$mnt"
-  done < <(df -B1 --output=source,size,used,avail,pcent,target 2>/dev/null | tail -n +2)
-}
-
-storage_line() {
-  local out="" glyph=$OK dev size used avail pct mnt name lvl c
-  while IFS=$'\t' read -r dev size used avail pct mnt; do
-    name=$(basename "$mnt"); [ "$mnt" = "/" ] && name=root
-    if   [ "$pct" -ge "$DISK_CRIT" ]; then c=$R; lvl=2
-    elif [ "$pct" -ge "$DISK_WARN" ]; then c=$Y; lvl=1
-    else c=$G; lvl=0; fi
-    [ $lvl -gt 0 ] && flag $lvl storage \
-      "$mnt is ${pct}% full ${D}($(human_bytes "$avail") free of $(human_bytes "$size"); thresholds ${DISK_WARN}% / ${DISK_CRIT}%)${N}"
-    [ $lvl -eq 2 ] && glyph=$ER; [ $lvl -eq 1 ] && [ "$glyph" != "$ER" ] && glyph=$WA
-    out="$out${out:+ ${D}·${N} }$name ${c}${pct}%${N}"
-  done < <(storage_records)
-  [ -n "$out" ] || out="${D}no local filesystems found${N}"
-  printf '%s %s%-8s%s %b\n' "$glyph" "$LBL" "storage" "$N" "$out"
-}
-
-largest_directories() {
-  local mnt=$1 scan scan_status bytes path shown=0 heading
-  if ! command -v timeout >/dev/null 2>&1; then
-    hint "Largest-directory scan unavailable (timeout is not installed)."
-    return
-  fi
-  scan=$(timeout 3s du -x -B1 --max-depth=1 -- "$mnt" 2>/dev/null)
-  scan_status=$?
-  if [ "$scan_status" -eq 0 ]; then
-    heading='Largest child directories:'
   else
-    heading='Largest readable child directories found before the scan stopped:'
-  fi
-  [ -n "$scan" ] && hint "$heading"
-  while IFS=$'\t' read -r bytes path; do
-    [ -n "$bytes" ] && [ -n "$path" ] && [ "$path" != "$mnt" ] || continue
-    sub "$path — $(human_bytes "$bytes")"
-    shown=$((shown + 1))
-  done < <(sort -nr -k1,1 <<<"$scan" | head -n 5)
-  [ "$shown" -gt 0 ] || hint "No readable child-directory sizes were returned."
-  if [ "$scan_status" -eq 124 ]; then
-    hint "Directory scan stopped after 3 seconds; the list is partial."
-  elif [ "$scan_status" -ne 0 ]; then
-    hint "Directory scan was incomplete (exit $scan_status); unreadable paths were skipped."
-  fi
-}
-
-storage_details() {
-  local dev size used avail pct mnt found=0 over=0 c g
-  section "Storage"
-  while IFS=$'\t' read -r dev size used avail pct mnt; do
-    found=$((found + 1))
-    if   [ "$pct" -ge "$DISK_CRIT" ]; then c=$R; g=$ER; over=$((over + 1))
-    elif [ "$pct" -ge "$DISK_WARN" ]; then c=$Y; g=$WA; over=$((over + 1))
-    else c=$G; g=$OK; fi
-    printf '%s%s %s — %s%s%%%s used (%s / %s, %s free)\n' \
-      "$M" "$g" "$mnt" "$c" "$pct" "$N" \
-      "$(human_bytes "$used")" "$(human_bytes "$size")" "$(human_bytes "$avail")"
-    if [ "$pct" -ge "$DISK_WARN" ]; then
-      largest_directories "$mnt"
-      printf '\n'
-    fi
-  done < <(storage_records)
-  if [ "$found" -eq 0 ]; then
-    item "$WA" "No local filesystems found."
-  elif [ "$over" -eq 0 ]; then
-    printf '\n'
-    hint "All filesystems are below the ${DISK_WARN}% warning threshold (critical at ${DISK_CRIT}%)."
-  fi
-}
-
-# Pending package updates are opt-in (--updates): checkupdates syncs a
-# temporary package database, so it touches the network and costs a second or
-# two. Only a line that looks like "pkg old -> new" counts, so a failure banner
-# printed by a broken tool cannot be mistaken for a long update list.
-updates_probe() {
-  [ "$UPDATES_ENABLED" = 1 ] || return 0
-  local available status count
-  if ! command -v checkupdates >/dev/null 2>&1; then
-    UPDATES_STATE=unknown; return 0
-  fi
-  # checkupdates: 0 = updates available, 2 = none, anything else = error
-  available=$(probe 20 checkupdates 2>/dev/null); status=$?
-  count=$(awk 'NF >= 4 && $3 == "->" {print}' <<<"$available" | grep -c .)
-  case "$status" in
-    0) [ "$count" -gt 0 ] && UPDATES_STATE=$count || UPDATES_STATE=unknown ;;
-    2) UPDATES_STATE=0 ;;
-    *) UPDATES_STATE=unknown ;;
-  esac
-}
-
-# ---------- right column: system (zombies, load, memory, swap) ----------
-system_line() {
-  local z=0 benign=0 zpid zppid zcomm pcomm load cores glyph=$OK zc=$G note="" bz match kind stray=""
-  local memp="" swapp="" cm=$G cs=$G swapbit="" upbit="" memvals
-  while read -r zpid zppid zcomm; do
-    match=0
-    for bz in ${BENIGN_ZOMBIES[@]+"${BENIGN_ZOMBIES[@]}"}; do
-      [ "$zcomm" = "$bz" ] && { match=1; break; }
+    for lv in "${l_rows[@]}" "${r_rows[@]}"; do
+      card_row "$width" "$lv" "$BRD"
     done
-    # zombies inside docker containers: PID 1 without an init never reaps
-    if [ "$match" = 0 ] && grep -q ':/system.slice/docker-' "/proc/$zpid/cgroup" 2>/dev/null; then
-      match=1
-    fi
-    if [ "$match" = 1 ]; then benign=$((benign+1)); kind=benign
-    else z=$((z+1)); kind=stray; stray="$stray${stray:+, }$zcomm ${D}(pid $zpid)${N}"; fi
-    pcomm=$(probe 5 ps -o comm= -p "$zppid" 2>/dev/null || true)
-    ZOMBIES+=("$zpid"$'\t'"$zcomm"$'\t'"$zppid"$'\t'"${pcomm:-?}"$'\t'"$kind")
-  done < <(probe 5 ps -eo pid=,ppid=,stat=,comm= 2>/dev/null | awk '$3 ~ /^Z/ {print $1, $2, $4}')
-  load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo '?')
-  cores=$(probe 5 nproc 2>/dev/null || echo '?')
-  memvals=$(awk '
-    /^MemTotal:/{t=$2} /^MemAvailable:/{a=$2}
-    /^SwapTotal:/{st=$2} /^SwapFree:/{sf=$2}
-    END {
-      if (t > 0 && a != "") printf "%d", (t - a) * 100 / t
-      printf "\t"
-      if (st > 0 && sf != "") printf "%d", (st - sf) * 100 / st
-    }' "$MEMINFO" 2>/dev/null)
-  IFS=$'\t' read -r memp swapp <<<"$memvals"
-  SYS_LOAD=$load; SYS_CORES=$cores; SYS_MEM=${memp:-?}; SYS_SWAP=$swapp
-  if [ "$z" -gt 10 ]; then glyph=$ER; zc=$R; flag 2 system "$z zombie processes: $stray"
-  elif [ "$z" -gt 1 ]; then glyph=$WA; zc=$Y; flag 1 system "$z zombie processes: $stray"
-  elif [ "$z" -eq 1 ]; then glyph=$WA; zc=$Y; flag 1 system "1 zombie process: $stray"; fi
-  [ "$benign" -gt 0 ] && note=" ${D}(+$benign)${N}"
-  # memory and swap: an unreadable value is unknown, never a green "0%"
-  if ! is_uint "$memp"; then
-    [ "$glyph" = "$OK" ] && glyph=$WA
-    cm=$Y
-    flag 1 system "memory usage could not be read from $MEMINFO"
-  elif [ "$memp" -ge "$MEM_CRIT" ]; then
-    glyph=$ER; cm=$R
-    flag 2 system "memory is ${memp}% in use ${D}(critical at ${MEM_CRIT}%)${N}"
-  elif [ "$memp" -ge "$MEM_WARN" ]; then
-    [ "$glyph" = "$OK" ] && glyph=$WA
-    cm=$Y
-    flag 1 system "memory is ${memp}% in use ${D}(warning at ${MEM_WARN}%)${N}"
   fi
-  if is_uint "$swapp"; then
-    swapbit=" ${D}·${N} ${cs}swap ${swapp}%${N}"
-    if [ "$swapp" -ge "$SWAP_WARN" ]; then
-      cs=$Y
-      swapbit=" ${D}·${N} ${cs}swap ${swapp}%${N}"
-      [ "$glyph" = "$OK" ] && glyph=$WA
-      flag 1 system "swap is ${swapp}% full ${D}(warning at ${SWAP_WARN}%)${N}"
-    fi
-  fi
-  updates_probe
-  case "$UPDATES_STATE" in
-    "") ;;
-    unknown)
-      upbit=" ${D}·${N} ${Y}updates unknown${N}"
-      [ "$glyph" = "$OK" ] && glyph=$WA
-      flag 1 system "pending updates could not be checked ${D}(checkupdates failed or is not installed)${N}" ;;
-    0) upbit=" ${D}·${N} ${G}up to date${N}" ;;
-    *)
-      if [ "$UPDATES_WARN" -gt 0 ] && [ "$UPDATES_STATE" -ge "$UPDATES_WARN" ]; then
-        upbit=" ${D}·${N} ${Y}${UPDATES_STATE} updates${N}"
-        [ "$glyph" = "$OK" ] && glyph=$WA
-        flag 1 system "${UPDATES_STATE} package updates are pending ${D}(warning at ${UPDATES_WARN})${N}"
-      else
-        upbit=" ${D}·${N} ${D}${UPDATES_STATE} updates${N}"
-      fi ;;
-  esac
-  printf '%s %s%-8s%s %b%s zombies%b%b %s·%s load %s/%s %s·%s %smem %s%%%s%s%s\n' \
-    "$glyph" "$LBL" "system" "$N" "$zc" "$z" "$N" "$note" "$D" "$N" "$load" "$cores" "$D" "$N" \
-    "$cm" "${memp:-?}" "$N" "$swapbit" "$upbit"
+
+  card_end "$width" "$BRD"
+  emit_card "$margin"
 }
 
-# ---------- bottom row: btrfs maintenance triad + error counters ----------
-btrfs_allocation_info() {
-  local mnt=$1 usage metrics size unallocated free pct used_pct state=unknown
-  if ! usage=$(btrfs filesystem usage -b "$mnt" 2>/dev/null); then
-    printf 'unknown\t0\t0\t0\t0\t0\n'
-    return
-  fi
-  metrics=$(awk '
-    /Device size:/{size=$NF}
-    /Device unallocated:/{unallocated=$NF}
-    /Free \(estimated\):/{estimated=$NF}
-    /Free \(statfs, df\):/{statfs=$NF}
-    END {
-      free = statfs != "" ? statfs : estimated
-      if (size > 0 && unallocated != "")
-        printf "%.0f\t%.0f\t%.0f\t%d", size, unallocated, free + 0, unallocated * 100 / size
-    }' <<<"$usage")
-  [ -n "$metrics" ] || { printf 'unknown\t0\t0\t0\t0\t0\n'; return; }
-  IFS=$'\t' read -r size unallocated free pct <<<"$metrics"
-  used_pct=$(df --output=pcent -- "$mnt" 2>/dev/null | tail -n 1)
-  used_pct=${used_pct//[!0-9]/}
-  if ! is_uint "$used_pct"; then
-    used_pct=$(( size > 0 ? (size - free) * 100 / size : 0 ))
-  fi
-  if [ "$pct" -ge 15 ]; then
-    state=ok
-  elif [ "$used_pct" -ge "$DISK_WARN" ]; then
-    state=capacity
-  elif [ "$pct" -lt 8 ]; then
-    state=critical
-  else
-    state=warn
-  fi
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$state" "$pct" "$used_pct" "$size" "$unallocated" "$free"
-}
+render_details() {
+  local raw_w width margin=' '
+  raw_w=$(resolve_width 118 140)
+  # Keep a 1-cell breathing margin on both sides inside the popup border.
+  width=$(( raw_w - 2 ))
+  [ "$width" -lt 58 ] && width=58
 
-btrfs_line() {
-  [ "$NO_BTRFS" = 1 ] && return 0
-  command -v btrfs >/dev/null 2>&1 || return 0
-  local fs_list glyph=$OK errs=0 e scrub="" last_us days res c lvl=0 mnt label esc
-  local stats io_unknown=0 allocation_seen=0
-  fs_list=$(btrfs_filesystems)
-  [ -n "$fs_list" ] || return 0   # no btrfs on this host: omit the row entirely
-  while IFS=: read -r mnt label esc smnt; do
-    # stats via any accessible mountpoint of the device (smnt), not necessarily
-    # the labeled one (which may be root-only, e.g. /var/lib/docker)
-    if [ -n "$smnt" ] && stats=$(btrfs device stats "$smnt" 2>/dev/null); then
-      e=$(awk '{s+=$NF} END{print s+0}' <<<"$stats")
-      errs=$((errs + e))
+  collect_all
+  sample_cpu_stats
+  sample_cpu_temp
+  sample_system_settings
+
+  details_banner "$width" "$margin"
+  render_alerts_card "$width" "$margin"
+
+  if [ "$width" -ge 86 ]; then
+    local gutter='  '
+    local lw=$(( (width - 2) / 2 ))
+    local rw=$(( width - 2 - lw ))
+
+    # Row 1: Compute | Memory & Swap
+    build_compute_card "$lw"; local -a left_a=("${CARD_LINES[@]}")
+    build_memory_card "$rw";  local -a right_a=("${CARD_LINES[@]}")
+    emit_card_pair "$margin" "$lw" "$rw" "$gutter" "$BRD" "$BRD" left_a right_a
+
+    # Row 2 & 3: Storage & Btrfs (full-width for long paths + wide meters)
+    render_storage_card "$width" "$margin"
+    render_btrfs_card "$width" "$margin"
+
+    # Row 4: Services (compact left) | Jobs & Protection (wider right)
+    local sw=$(( (width - 2) * 46 / 100 ))
+    [ "$sw" -lt 49 ] && sw=49
+    local jw=$(( width - 2 - sw ))
+    build_services_card "$sw";        local -a left_b=("${CARD_LINES[@]}")
+    build_jobs_protection_card "$jw"; local -a right_b=("${CARD_LINES[@]}")
+    emit_card_pair "$margin" "$sw" "$jw" "$gutter" "$BRD" "$BRD" left_b right_b
+
+    # Row 5: Top Processes | Units & Diagnostics (or full-width Diagnostics when
+    # there are failed unit logs so journalctl output gets maximum room!)
+    if [ "$JOBS_SEV" -gt 0 ]; then
+      build_top_procs_card "$width"
+      emit_card "$margin"
+      build_diagnostics_card "$width"
+      emit_card "$margin"
     else
-      io_unknown=1
+      build_top_procs_card "$lw";   local -a left_c=("${CARD_LINES[@]}")
+      build_diagnostics_card "$rw"; local -a right_c=("${CARD_LINES[@]}")
+      emit_card_pair "$margin" "$lw" "$rw" "$gutter" "$BRD" "$BRD" left_c right_c
     fi
-    last_us=$(systemctl show "btrfs-scrub@$esc.timer" -p LastTriggerUSec --value 2>/dev/null)
-    if [ -z "$last_us" ] || [ "$last_us" = "n/a" ]; then
-      scrub="$scrub${scrub:+ }${D}$label —${N}"     # no scrub timer: visible, not alarming
-      continue
-    fi
-    days=$(age_days "$last_us")
-    res=$(systemctl show "btrfs-scrub@$esc.service" -p Result --value 2>/dev/null)
-    c=$G
-    if [ "$res" != "success" ] && [ -n "$res" ]; then
-      c=$R; lvl=2; flag 2 btrfs "scrub of $mnt failed ${D}(result: $res)${N}"
-    elif [ "$days" -gt 40 ]; then
-      c=$Y; lvl=1; flag 1 btrfs "scrub of $mnt last ran ${days}d ago ${D}(expected within 40d)${N}"
-    fi
-    scrub="$scrub${scrub:+ }$label ${c}${days}d${N}"
-  done <<<"$fs_list"
-  # trim: weekly fstrim.timer (discard=async may run inline too; this is the sweep)
-  local trim="${D}—${N}"
-  last_us=$(systemctl show fstrim.timer -p LastTriggerUSec --value 2>/dev/null)
-  if [ -n "$last_us" ] && [ "$last_us" != "n/a" ]; then
-    days=$(age_days "$last_us")
-    res=$(systemctl show fstrim.service -p Result --value 2>/dev/null)
-    c=$G
-    if [ "$res" != "success" ] && [ -n "$res" ]; then
-      c=$R; lvl=2; flag 2 btrfs "fstrim failed ${D}(result: $res)${N}"
-    elif [ "$days" -gt 10 ]; then
-      c=$Y; lvl=$((lvl > 1 ? lvl : 1)); flag 1 btrfs "fstrim last ran ${days}d ago ${D}(expected weekly)${N}"
-    fi
-    trim="${c}${days}d${N}"
-  fi
-  # Low unallocated device space only suggests balance while the filesystem
-  # still has ordinary free space. On a nearly full filesystem it is a symptom
-  # of capacity pressure already reported by the storage row.
-  local alloc="${G}ok${N}" action_pct=101 action_fs="" action_lvl=0
-  local capacity_pct=101 capacity_fs="" unknown=0 info state pct used_pct size unallocated free
-  while IFS=: read -r mnt label esc smnt; do
-    [ -n "$smnt" ] || smnt=$mnt
-    info=$(btrfs_allocation_info "$smnt")
-    IFS=$'\t' read -r state pct used_pct size unallocated free <<<"$info"
-    case "$state" in
-      critical)
-        allocation_seen=1
-        flag 2 btrfs "$mnt has only ${pct}% of its device unallocated ${D}($(human_bytes "$unallocated") of $(human_bytes "$size"), yet $(human_bytes "$free") free) — below the 8% critical mark${N}"
-        if [ "$action_lvl" -lt 2 ] || [ "$pct" -lt "$action_pct" ]; then
-          action_lvl=2; action_pct=$pct; action_fs=$label
-        fi ;;
-      warn)
-        allocation_seen=1
-        flag 1 btrfs "$mnt has only ${pct}% of its device unallocated ${D}($(human_bytes "$unallocated") of $(human_bytes "$size"), yet $(human_bytes "$free") free) — below the 15% comfort mark${N}"
-        if [ "$action_lvl" -eq 0 ] || { [ "$action_lvl" -eq 1 ] && [ "$pct" -lt "$action_pct" ]; }; then
-          action_lvl=1; action_pct=$pct; action_fs=$label
-        fi ;;
-      capacity)
-        allocation_seen=1
-        if [ "$pct" -lt "$capacity_pct" ]; then capacity_pct=$pct; capacity_fs=$label; fi ;;
-      ok) allocation_seen=1 ;;
-      *) unknown=1 ;;
-    esac
-  done <<<"$fs_list"
-  if [ "$action_lvl" -eq 2 ]; then
-    alloc="${R}$action_fs ${action_pct}% unalloc${N}"; lvl=2
-  elif [ "$action_lvl" -eq 1 ]; then
-    alloc="${Y}$action_fs ${action_pct}% unalloc${N}"; lvl=$((lvl > 1 ? lvl : 1))
-  elif [ -n "$capacity_fs" ]; then
-    alloc="${D}$capacity_fs capacity-bound${N}"
-  elif [ "$allocation_seen" -eq 0 ] || [ "$unknown" -eq 1 ]; then
-    alloc="${Y}unknown${N}"; lvl=$((lvl > 1 ? lvl : 1))
-    flag 1 btrfs "allocation state could not be read for at least one filesystem ${D}(btrfs filesystem usage failed)${N}"
-  fi
-  bump $lvl
-  [ $lvl -eq 1 ] && glyph=$WA; [ $lvl -eq 2 ] && glyph=$ER
-  if [ "$errs" -gt 0 ]; then glyph=$ER; flag 2 btrfs "$errs device I/O error(s) recorded across btrfs filesystems"; fi
-  if [ "$io_unknown" -eq 1 ]; then
-    [ "$glyph" = "$OK" ] && glyph=$WA
-    flag 1 btrfs "device error counters could not be read for at least one filesystem ${D}(no accessible mountpoint)${N}"
-  fi
-  printf '%s %s%-8s%s scrub: %b %s·%s trim %b %s·%s alloc %b %s·%s %b io errors\n' \
-    "$glyph" "$LBL" "btrfs" "$N" "$scrub" "$D" "$N" "$trim" "$D" "$N" "$alloc" "$D" "$N" \
-    "$([ "$errs" -gt 0 ] && printf '%s%s%s' "$R" "$errs" "$N" || { [ "$io_unknown" -eq 1 ] && printf '%sunknown%s' "$Y" "$N" || printf '%s0%s' "$G" "$N"; })"
-}
-
-btrfs_details() {
-  [ "$NO_BTRFS" = 1 ] && return 0
-  command -v btrfs >/dev/null 2>&1 || return 0
-  local fs_list mnt label esc smnt stats errors info state pct used_pct size unallocated free
-  fs_list=$(btrfs_filesystems)
-  [ -n "$fs_list" ] || return 0
-  local g pc ec explain=0
-  section "Btrfs allocation and I/O"
-  while IFS=: read -r mnt label esc smnt; do
-    [ -n "$smnt" ] || smnt=$mnt
-    info=$(btrfs_allocation_info "$smnt")
-    IFS=$'\t' read -r state pct used_pct size unallocated free <<<"$info"
-    if stats=$(btrfs device stats "$smnt" 2>/dev/null); then
-      errors=$(awk '{sum+=$NF} END{print sum+0}' <<<"$stats")
-    else
-      errors=unknown
-    fi
-    case "$state" in
-      critical) g=$ER; pc=$R ;;
-      warn|capacity|unknown) g=$WA; pc=$Y ;;
-      *) g=$OK; pc=$G ;;
-    esac
-    if [ "$errors" = unknown ]; then ec=$Y; [ "$g" = "$OK" ] && g=$WA
-    elif [ "$errors" != 0 ]; then ec=$R; g=$ER
-    else ec=$G; fi
-    printf '%s%s %s — %s%% used %s·%s %s%s%% unallocated%s %s(%s of %s)%s %s·%s %s free %s·%s I/O errors: %s%s%s\n' \
-      "$M" "$g" "$mnt" "$used_pct" "$D" "$N" "$pc" "$pct" "$N" \
-      "$D" "$(human_bytes "$unallocated")" "$(human_bytes "$size")" "$N" \
-      "$D" "$N" "$(human_bytes "$free")" "$D" "$N" "$ec" "$errors" "$N"
-    case "$state" in
-      capacity)
-        sub "Low unallocated device space is a consequence of filesystem capacity pressure."
-        sub "Delete or move data first; balancing does not create free space." ;;
-      critical|warn)
-        explain=1
-        sub "Low unallocated device space despite ordinary free space suggests sparse chunks."
-        sub "Inspect chunk usage before considering a targeted balance."
-        hint "Inspect:  sudo btrfs filesystem usage $mnt"
-        hint "Reclaim:  sudo btrfs balance start -dusage=50 $mnt   (compacts half-empty data chunks)" ;;
-      unknown)
-        sub "${Y}Allocation details could not be read.${N}" ;;
-    esac
-    [ "$errors" != 0 ] && [ "$errors" != unknown ] \
-      && sub "${R}Nonzero device error counters require investigation.${N}"
-    [ "$errors" = unknown ] && sub "${Y}Device error counters could not be read.${N}"
-    # healthy entries stay compact; only annotated ones get breathing room
-    [ "$state" = ok ] && [ "$errors" = 0 ] || printf '\n'
-  done <<<"$fs_list"
-  if [ "$explain" -eq 1 ]; then
-    hint "\"Unallocated\" is raw device space not yet assigned to any data/metadata chunk. Btrfs needs it"
-    hint "to grow metadata or create new chunks; when it runs out, writes can fail with ENOSPC even"
-    hint "though df still reports free space. Below 15% is a warning, below 8% is critical."
-  fi
-}
-
-# ---------- assembly ----------
-main() {
-  local left=() right=() i l r spec t_label t_unit t_stale t_name rows
-  tmp=$(mktemp -d) || die "mktemp failed"       # global on purpose: EXIT trap outlives main
-  trap 'rm -rf "$tmp"' EXIT
-
-  # left column in flag order (per-line redirection: no subshells, $worst survives)
-  i=0
-  for spec in ${LEFT_SPEC[@]+"${LEFT_SPEC[@]}"}; do
-    case "$spec" in
-      timer:*)
-        IFS=: read -r _ t_label t_unit t_stale t_name <<<"$spec"
-        timer_line "$t_label" "$t_unit" "$t_stale" "${t_name-}" > "$tmp/left.$i" ;;
-      snapshots)
-        snapshot_line > "$tmp/left.$i" ;;
-    esac
-    left+=("$(cat "$tmp/left.$i")"); i=$((i+1))
-  done
-  # right column: live state, top to bottom
-  system_line   > "$tmp/system"
-  services_line > "$tmp/services"
-  jobs_line     > "$tmp/jobs"
-  storage_line  > "$tmp/storage"
-  right=("$(cat "$tmp/system")")
-  [ -s "$tmp/services" ] && right+=("$(cat "$tmp/services")")
-  right+=("$(cat "$tmp/jobs")" "$(cat "$tmp/storage")")
-  btrfs_line > "$tmp/btrfs"
-
-  # header: title + verdict on one line (widget config: title = "")
-  case $worst in
-    0) echo "${G}●${N} ${B}${TITLE}${N} ${D}·${N} ${G}all systems healthy${N}" ;;
-    1) echo "${Y}●${N} ${B}${TITLE}${N} ${D}·${N} ${Y}attention needed${N}" ;;
-    *) echo "${R}●${N} ${B}${TITLE}${N} ${D}·${N} ${R}problems detected${N}" ;;
-  esac
-  echo
-
-  if [ "$SINGLE_COLUMN" = 1 ] || [ ${#left[@]} -eq 0 ]; then
-    for l in ${left[@]+"${left[@]}"} "${right[@]}"; do printf '%s\n' "$l"; done
+    render_settings_card "$width" "$margin"
   else
-    rows=${#left[@]}
-    [ ${#right[@]} -gt "$rows" ] && rows=${#right[@]}
-    for (( i=0; i<rows; i++ )); do
-      l=""; r=""
-      [ "$i" -lt ${#left[@]} ] && l=${left[$i]}
-      [ "$i" -lt ${#right[@]} ] && r=${right[$i]}
-      pair "$l" "$r"
-    done
+    # Narrow terminal: clean single-column stacked cards.
+    build_compute_card "$width";         emit_card "$margin"
+    build_memory_card "$width";          emit_card "$margin"
+    render_storage_card "$width" "$margin"
+    render_btrfs_card "$width" "$margin"
+    build_services_card "$width";        emit_card "$margin"
+    build_jobs_protection_card "$width"; emit_card "$margin"
+    build_top_procs_card "$width";       emit_card "$margin"
+    build_diagnostics_card "$width";     emit_card "$margin"
+    render_settings_card "$width" "$margin"
   fi
-  [ -s "$tmp/btrfs" ] && cat "$tmp/btrfs"
-  return 0
 }
 
 if [ "$DETAILS" = 1 ]; then
-  details_main
+  render_details
 else
-  main
+  render_hud
 fi

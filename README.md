@@ -4,7 +4,7 @@
 
 ![Clock mode with Evangelion theme and command widgets](./assets/screenshot-clock-widgets-evangelion.png)
 
-Clock mode supports runtime themes; these screenshots show the built-in `nerv` and `evangelion` themes with command widgets. Press `Shift+T` to cycle `default` → `evangelion` → `nerv`.
+Clock mode supports runtime themes (`Shift+T` cycles `default` → `evangelion` → `nerv`), a slim bottom system-health HUD with mouse-hover tooltips, and a `btop`-style monitor popup (`d`).
 
 `tclock` is a terminal clock app with clock, timer, stopwatch, and countdown modes.
 
@@ -249,7 +249,17 @@ args = ["--details"]    # appended to service-monitor
 # timeout_secs = 45     # optional; otherwise inherits the widget timeout
 ```
 
-The binding is active only while its widget is visible. If visible widgets share a key, the last widget scrolled with the mouse wins; otherwise the first matching widget in config order does. Widget actions take precedence over the clock's mode-switch keys when deliberately assigned the same character. Inside a popup, use the mouse wheel, arrow keys, `PageUp`/`PageDown`, `Home`, or `End` to scroll, and `Esc` to close it.
+The binding is active only while its widget is visible. If visible widgets share a key, the last widget scrolled with the mouse wins; otherwise the first matching widget in config order does. Widget actions take precedence over the clock's mode-switch keys when deliberately assigned the same character. Inside a popup, use the mouse wheel, arrow keys, `j`/`k`, `PageUp`/`PageDown`, `Home`, or `End` to scroll, `r` to refresh, and `Esc` to close it. Popup and widget commands also receive `TCLOCK_WIDGET_WIDTH`, `TCLOCK_WIDGET_HEIGHT`, and `TCLOCK_WIDGET_TOOLTIPS=1`.
+
+### Widget hover tooltips
+
+Widgets can attach floating mouse-hover tooltips to any span of output using private OSC 777 markers (enabled automatically when `tclock` sets `TCLOCK_WIDGET_TOOLTIPS=1`):
+
+```text
+\x1b]777;tclock-tip;<title>\t<body>\x07<visible text>\x1b]777;tclock-tip;\x07
+```
+
+Use `\n`, `\t`, `\e`, and `\\` inside the OSC payload for multi-line or ANSI-styled tooltip content. Moving the mouse over an annotated indicator shows a rounded popover anchored above it without leaving the clock screen.
 
 ### Fullscreen widgets
 
@@ -322,9 +332,11 @@ The raw `wttr.in` command above still works if you prefer no extra script, but t
 
 ### Bundled example: system-health widget
 
-The repo ships a ready-to-use widget at [`examples/widgets/tclock-system-health`](./examples/widgets/tclock-system-health). The AUR package installs it as `/usr/bin/tclock-system-health`; release tarballs include it beside `tclock`, so manual installs can extract it to `~/.local/bin` or copy it to `/usr/local/bin`. It renders a two-column health dashboard with a one-line verdict header: backup/cleanup timer freshness, timeshift snapshots, live system/services/jobs/storage state, and a full-width btrfs row (scrub age per filesystem, fstrim age, allocation pressure, device I/O error counters) — all without root. A failed automount whose paired mount has recovered is shown as a retained warning instead of a live failure. Low Btrfs device-unallocated space is reported as a separate allocation problem only while the filesystem still has ordinary free space; when the filesystem itself is nearly full, the storage alert remains the actionable diagnosis.
+The repo ships a ready-to-use widget at [`examples/widgets/tclock-system-health`](./examples/widgets/tclock-system-health). The AUR package installs it as `/usr/bin/tclock-system-health`; release tarballs include it beside `tclock`, so manual installs can extract it to `~/.local/bin` or copy it to `/usr/local/bin`. It renders a slim 2–3 line telemetry HUD with icons, proportional mini-meters, and mouse-hover tooltips on every indicator: a hairline verdict header, live load/memory/swap/storage/services/jobs vitals, and a compact protection & btrfs strip (backup/cleanup timers, Snapper/Limine or Timeshift/GRUB snapshots, btrfs scrub/trim/allocation/I/O) — all without root. Hovering any indicator in `tclock` pops a quick breakdown right above it (all mounted filesystems, daemon list, zombie parents, timer schedules, or Btrfs per-device stats). A failed automount whose paired mount has recovered is shown as a retained warning instead of a live failure. Low Btrfs device-unallocated space is reported as a separate allocation problem only while the filesystem still has ordinary free space; when the filesystem itself is nearly full, the storage alert remains the actionable diagnosis.
 
-Run it with no arguments and it auto-detects common setups (backup-looking user timers with staleness derived from each timer's own period, timeshift via grub-btrfs, btrfs rows only when btrfs is mounted, removable media excluded). Host-specific tuning is plain flags — see `tclock-system-health --help`. The intended pattern is a tiny wrapper script on your PATH holding your host's flags, referenced from the widget config.
+![System health hover tooltip over the slim HUD](./assets/screenshot-system-health-tooltip.png)
+
+Run it with no arguments and it auto-detects common setups (backup-looking user timers with staleness derived from each timer's own period, Snapper snapshots via `/boot/limine.conf` or Timeshift via `/boot/grub/grub-btrfs.cfg`, btrfs rows only when btrfs is mounted, removable media excluded). Host-specific tuning is plain flags — see `tclock-system-health --help`. Use `--icons auto|nerd|unicode|ascii` to choose the icon style (`auto` uses Nerd Font glyphs when `fc-match monospace` resolves to a Nerd Font and falls back to universal Unicode symbols otherwise), and `--limine-conf PATH` / `--grub-btrfs-cfg PATH` to pin a snapshot source (`--snapshot-stale-hours N` optionally sets an age threshold for Limine/Snapper snapshots). The intended pattern is a tiny wrapper script on your PATH holding your host's flags, referenced from the widget config.
 
 The checks follow one rule: **unreadable is never healthy**. A probe that times out or returns nothing becomes `unknown` and raises the verdict, instead of quietly reporting a green zero. Each probe also runs under a hard `timeout`, so a wedged `systemctl` cannot freeze the clock. The optional services row checks the desktop daemons at the scope systemd actually defines them in (`pipewire`, `wireplumber` and `xdg-desktop-portal` as user units; `NetworkManager` and `bluetooth` as system units); a unit that is not installed, or one the host masked on purpose, is omitted rather than reported as broken. Use `--service LABEL:SCOPE:UNIT` to check your own units instead, or `--no-services` to drop the row. The system row also reports swap usage, and `--updates` adds a pending-update count via `checkupdates` (opt-in, because it syncs a temporary package database over the network; informational unless you pass `--updates-warn N`).
 
@@ -350,7 +362,9 @@ Example wrapper using the NERV theme:
 exec tclock-system-health --theme nerv "$@"
 ```
 
-Press `d` while the widget is visible to open the details popup. It starts with a **Flagged** list — every warning or critical finding behind the dashboard verdict, worst first, tagged with the row it came from — followed by sections for failed or retained units and unsuccessful timer jobs, core services, system state (zombie processes with their parents, load, memory, swap, pending updates), Timeshift snapshots, scheduled jobs, storage, and Btrfs allocation and I/O state. Storage details include exact used/free values and a three-second, best-effort scan of the largest readable child directories for filesystems over the warning threshold. The command is read-only: it never resets units, deletes files, or runs a balance (it only prints the commands you could run). `Esc` closes the popup.
+Press `d` while the widget is visible to open the `btop`-style system monitor popup. It opens with a host/uptime/verdict banner and a **Flagged** alerts card (highlighting every warning or critical finding behind the verdict), followed by rounded telemetry cards for Compute (live CPU %, load average, temperature, tasks, zombies), Memory & Swap (dual-segment active + cache RAM bar and swap meter), Storage (per-mount progress bars with exact used/free values and a three-second, best-effort largest-directory scan for mounts over the warning threshold), Btrfs Health (allocation meters, scrub/trim ages, I/O errors), Services, Jobs & Protection (scheduled timers and Snapper/Limine or Timeshift snapshots), Top Processes (CPU & RAM), Units & Diagnostics (failed/retained systemd units with journal excerpts and zombie parents), and System Settings (power profile, CPU governor/EPP/boost, GPU temp & power when available, sleep mode, idle daemon & sleep inhibitors, logind policy, swappiness, zram, and I/O scheduler). The command is read-only: it never resets units, deletes files, or runs a balance (it only prints the commands you could run). Press `r` to refresh live metrics or `Esc` to close the popup.
+
+![btop-style system health monitor popup](./assets/screenshot-system-health-monitor.png)
 
 ### Screenshot example
 

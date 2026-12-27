@@ -69,13 +69,17 @@ label = "details"
 args = ["--details"]
 ```
 
-The popup action is theme-aware too: press `d` for a flagged-problems summary followed by failed/retained-unit, timer-job, services, system (zombies/load/memory/swap/updates), snapshot, scheduled-job, storage-capacity, and Btrfs allocation/I/O details, then `Esc` to close it. Diagnostics are read-only, and the largest-directory scan is capped at three seconds per filesystem over the configured warning threshold.
+The popup action is theme-aware too: press `d` for a `btop`-style system monitor popup with a flagged-alerts card at the top, live Compute (CPU/load/temp/tasks) and dual-segment Memory & Swap meters, per-mount Storage progress bars, Btrfs allocation/scrub/trim/I/O gauges, Services and Jobs & Protection panels, Top Processes, and failed/retained systemd unit diagnostics. Press `r` inside the popup to refresh, `↑`/`↓`/`j`/`k`/`PageUp`/`PageDown`/`Home`/`End` (or the mouse wheel) to scroll, and `Esc` to close it. Diagnostics are read-only, and the largest-directory scan is capped at three seconds per filesystem over the configured warning threshold.
 
 ## Built-in themes
 
-- `default`: the original compact health palette: green OK, yellow warning, red error, cyan labels.
-- `evangelion`: the original purple/lavender Evangelion-inspired palette with orange labels and EVA green accents.
-- `nerv`: screenshot-inspired NERV colors: red monitor clock, hot amber chrome/warnings, EVA mint OK/active markers, alarm red failures.
+- `default`: modern terminal instrumentation palette: emerald OK, warm amber warning, coral-red error, sky-cyan labels, slate borders.
+- `evangelion`: the original purple/lavender Evangelion-inspired palette with orange labels, deep indigo frames, and EVA green accents.
+- `nerv`: screenshot-inspired NERV colors: red monitor clock, hot amber chrome/warnings, burnt-amber borders, EVA mint OK/active markers, alarm red failures.
+
+## Icons
+
+`tclock-system-health` supports `--icons auto|nerd|unicode|ascii` (or `TCLOCK_SYSTEM_HEALTH_ICONS` / `TCLOCK_WIDGET_ICONS`). `auto` uses 1-cell BMP Nerd Font glyphs when `fc-match monospace` resolves to a Nerd Font and falls back to universal Unicode symbols otherwise.
 
 ## Add a new theme
 
@@ -90,6 +94,10 @@ Add a function named `theme_<name>()` that sets these semantic variables:
 - `B`: title emphasis.
 - `N`: reset sequence.
 - `LBL`: section labels.
+- `BRD`: rounded box borders and hairlines.
+- `TRK`: empty meter bar tracks.
+- `ACC`: secondary telemetry accent (e.g., RAM cache segment, host info).
+- `HI`: high-contrast numeric value text.
 - `OK`, `WA`, `ER`: status glyphs built from the colors above.
 
 Example skeleton:
@@ -103,6 +111,10 @@ theme_example() {
   B=$'\033[1m'
   N=$'\033[0m'
   LBL=$(sgr '1;38;5;39')
+  BRD=$(sgr '38;5;240')
+  TRK=$(sgr '38;5;238')
+  ACC=$(sgr '38;5;75')
+  HI=$(sgr '38;5;252')
   OK="${G}✔${N}"
   WA="${Y}▲${N}"
   ER="${R}✖${N}"

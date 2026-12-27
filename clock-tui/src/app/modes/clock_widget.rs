@@ -17,7 +17,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Clear, Paragraph, Widget, Wrap},
+    widgets::{Block, BorderType, Clear, Paragraph, Widget, Wrap},
 };
 
 use crate::config::{
@@ -52,8 +52,14 @@ const MIN_WIDGET_ROW_HEIGHT: u16 = 8;
 // rendering an unusable sliver.
 const MIN_BOTTOM_WIDGET_HEIGHT: u16 = 3;
 const WIDGET_THEME_ENV: &str = "TCLOCK_WIDGET_THEME";
-const POPUP_MAX_WIDTH: u16 = 110;
-const POPUP_MAX_HEIGHT: u16 = 30;
+const WIDGET_WIDTH_ENV: &str = "TCLOCK_WIDGET_WIDTH";
+const WIDGET_HEIGHT_ENV: &str = "TCLOCK_WIDGET_HEIGHT";
+const WIDGET_TOOLTIPS_ENV: &str = "TCLOCK_WIDGET_TOOLTIPS";
+const TOOLTIP_OSC_PREFIX: &str = "777;tclock-tip;";
+const TOOLTIP_MAX_WIDTH: u16 = 74;
+const TOOLTIP_MAX_HEIGHT: u16 = 16;
+const POPUP_MAX_WIDTH: u16 = 124;
+const POPUP_MAX_HEIGHT: u16 = 46;
 const POPUP_MARGIN: u16 = 2;
 
 pub(crate) struct ClockWidgets {
@@ -62,8 +68,10 @@ pub(crate) struct ClockWidgets {
     rx: Receiver<WidgetMessage>,
     cancel: Arc<AtomicBool>,
     viewports: Vec<Rect>,
+    terminal_area: Rect,
     active_widget: Option<usize>,
     fullscreen_widget: Option<usize>,
+    hover: Option<HoveredTooltip>,
     themes: Vec<String>,
     theme_index: usize,
     groups: Vec<String>,
@@ -76,6 +84,27 @@ pub(crate) struct ClockWidgets {
     popup_handle: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct WidgetTooltip {
+    title: Option<String>,
+    body: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TooltipRegion {
+    line: usize,
+    start_col: u16,
+    end_col: u16,
+    tooltip: WidgetTooltip,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HoveredTooltip {
+    column: u16,
+    row: u16,
+    tooltip: WidgetTooltip,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ClockTheme {
     pub(crate) clock_style: Style,
@@ -83,6 +112,7 @@ pub(crate) struct ClockTheme {
     pub(crate) widget_style: Style,
     pub(crate) widget_title_style: Style,
     pub(crate) widget_marker_style: Style,
+    pub(crate) widget_border_style: Style,
 }
 
 impl ClockTheme {
@@ -107,6 +137,7 @@ impl ClockTheme {
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD)
                 .remove_modifier(Modifier::DIM),
+            widget_border_style: base_style.fg(Color::DarkGray),
         }
     }
 
@@ -127,6 +158,7 @@ impl ClockTheme {
                 .fg(Color::Indexed(118))
                 .add_modifier(Modifier::BOLD)
                 .remove_modifier(Modifier::DIM),
+            widget_border_style: base_style.fg(Color::Indexed(61)),
         }
     }
 
@@ -147,6 +179,7 @@ impl ClockTheme {
                 .fg(Color::Indexed(48))
                 .add_modifier(Modifier::BOLD)
                 .remove_modifier(Modifier::DIM),
+            widget_border_style: base_style.fg(Color::Indexed(130)),
         }
     }
 }
@@ -240,8 +273,10 @@ impl ClockWidgets {
             rx,
             cancel,
             viewports: Vec::new(),
+            terminal_area: Rect::default(),
             active_widget: None,
             fullscreen_widget: None,
+            hover: None,
             themes,
             theme_index: 0,
             groups,
@@ -268,6 +303,7 @@ impl ClockWidgets {
         self.viewports.fill(Rect::default());
         self.active_widget = None;
         self.fullscreen_widget = None;
+        self.hover = None;
     }
 
     pub(crate) fn tick(&mut self) {
@@ -331,11 +367,12 @@ impl ClockWidgets {
             let command = widget.command.clone();
             let timeout = widget.timeout;
             let theme = theme.clone();
+            let viewport = self.viewports.get(index).copied().unwrap_or_default();
             let tx = self.tx.clone();
             let cancel = self.cancel.clone();
 
             widget.handle = Some(thread::spawn(move || {
-                let output = run_command(command, timeout, cancel, theme);
+                let output = run_command(command, timeout, cancel, theme, viewport);
                 let _ = tx.send(WidgetMessage { index, output });
             }));
         }
@@ -347,6 +384,7 @@ impl ClockWidgets {
         }
 
         self.theme_index = (self.theme_index + 1) % self.themes.len();
+        self.hover = None;
         let now = Instant::now();
         for widget in &mut self.widgets {
             if widget.visible {
@@ -372,6 +410,7 @@ impl ClockWidgets {
         self.group_index = (self.group_index + 1) % self.groups.len();
         self.active_widget = None;
         self.fullscreen_widget = None;
+        self.hover = None;
     }
 
     fn current_group(&self) -> Option<&str> {
@@ -415,6 +454,7 @@ impl ClockWidgets {
         buf: &mut Buffer,
         theme: ClockTheme,
     ) {
+        self.terminal_area = terminal_area;
         self.viewports = vec![Rect::default(); self.widgets.len()];
         for widget in &mut self.widgets {
             widget.visible = false;
@@ -521,6 +561,7 @@ impl ClockWidgets {
         if let Some(index) = self.fullscreen_widget {
             if self.widgets[index].fullscreen_key == Some(key) {
                 self.fullscreen_widget = None;
+                self.hover = None;
                 return true;
             }
         }
@@ -529,16 +570,92 @@ impl ClockWidgets {
             .map(|(index, ())| index);
         if target.is_some() {
             self.fullscreen_widget = target;
+            self.hover = None;
         }
         target.is_some()
     }
 
     pub(crate) fn exit_fullscreen(&mut self) {
         self.fullscreen_widget = None;
+        self.hover = None;
     }
 
     pub(crate) fn is_fullscreen(&self) -> bool {
         self.fullscreen_widget.is_some()
+    }
+
+    pub(crate) fn render_tooltip(&self, terminal_area: Rect, buf: &mut Buffer, theme: ClockTheme) {
+        if self.popup.is_some() {
+            return;
+        }
+        let Some(hover) = &self.hover else {
+            return;
+        };
+        let lines = ansi_lines(&hover.tooltip.body, theme.widget_style);
+        let area = tooltip_area(
+            terminal_area,
+            hover.column,
+            hover.row,
+            hover.tooltip.title.as_deref(),
+            &lines,
+        );
+        if area.width < 4 || area.height < 3 {
+            return;
+        }
+
+        Clear.render(area, buf);
+        let mut block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme.widget_border_style)
+            .style(theme.widget_style);
+        if let Some(title) = &hover.tooltip.title {
+            block = block
+                .title(format!(" {title} "))
+                .title_style(theme.widget_title_style);
+        }
+        let inner = block.inner(area);
+        block.render(area, buf);
+
+        let padded = if inner.width > 2 {
+            Rect {
+                x: inner.x + 1,
+                width: inner.width - 2,
+                ..inner
+            }
+        } else {
+            inner
+        };
+
+        Paragraph::new(Text::from(lines))
+            .style(theme.widget_style)
+            .wrap(Wrap { trim: false })
+            .render(padded, buf);
+    }
+
+    pub(crate) fn on_mouse_move(&mut self, column: u16, row: u16) {
+        if self.popup.is_some() {
+            self.hover = None;
+            return;
+        }
+        let Some(index) = self.hit_test(column, row) else {
+            self.hover = None;
+            return;
+        };
+        let widget = &self.widgets[index];
+        let viewport = self.viewports[index];
+        if !widget.visible || viewport.width == 0 || viewport.height == 0 {
+            self.hover = None;
+            return;
+        }
+        let rel_col = column.saturating_sub(viewport.x);
+        let rel_row = row.saturating_sub(viewport.y);
+        self.hover = widget
+            .tooltip_at(rel_col, rel_row, viewport.width)
+            .map(|tooltip| HoveredTooltip {
+                column,
+                row,
+                tooltip,
+            });
     }
 
     pub(crate) fn render_popup(
@@ -559,9 +676,15 @@ impl ClockWidgets {
 
         Clear.render(area, buf);
         let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme.widget_border_style)
             .title(format!(" {} ", popup.title))
             .title_style(theme.widget_title_style)
-            .title_bottom(" Esc close · ↑/↓ scroll ")
+            .title_bottom(
+                Line::from(" Esc close · ↑/↓/j/k scroll · r refresh ")
+                    .style(theme.widget_border_style)
+                    .right_aligned(),
+            )
             .style(theme.widget_style);
         let inner = block.inner(area);
         self.popup_viewport = inner;
@@ -591,11 +714,6 @@ impl ClockWidgets {
         let widget = &self.widgets[widget_index];
         let action = &widget.popup_actions[action_index];
         let title = popup_title(widget, action);
-        let command = action.command.clone();
-        let timeout = action.timeout;
-        let theme = self.current_theme().to_string();
-        let tx = self.popup_tx.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
 
         self.popup = Some(WidgetPopup {
             widget_index,
@@ -604,17 +722,59 @@ impl ClockWidgets {
             output: "Loading...".to_string(),
             scroll: 0,
         });
+        self.hover = None;
         self.popup_viewport = Rect::default();
+        self.spawn_popup_command(widget_index, action_index);
+        true
+    }
+
+    pub(crate) fn refresh_popup(&mut self) {
+        let Some((widget_index, action_index)) = self
+            .popup
+            .as_ref()
+            .map(|popup| (popup.widget_index, popup.action_index))
+        else {
+            return;
+        };
+        if let Some(cancel) = self.popup_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = self.popup_handle.take() {
+            let _ = handle.join();
+        }
+        while self.popup_rx.try_recv().is_ok() {}
+        self.spawn_popup_command(widget_index, action_index);
+    }
+
+    fn spawn_popup_command(&mut self, widget_index: usize, action_index: usize) {
+        let action = &self.widgets[widget_index].popup_actions[action_index];
+        let command = action.command.clone();
+        let timeout = action.timeout;
+        let theme = self.current_theme().to_string();
+        let viewport = self.expected_popup_inner_area();
+        let tx = self.popup_tx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+
         self.popup_cancel = Some(cancel.clone());
         self.popup_handle = Some(thread::spawn(move || {
-            let output = run_command(command, timeout, cancel, theme);
+            let output = run_command(command, timeout, cancel, theme, viewport);
             let _ = tx.send(PopupMessage {
                 widget_index,
                 action_index,
                 output,
             });
         }));
-        true
+    }
+
+    fn expected_popup_inner_area(&self) -> Rect {
+        if self.popup_viewport.width > 0 && self.popup_viewport.height > 0 {
+            return self.popup_viewport;
+        }
+        if self.terminal_area.width == 0 || self.terminal_area.height == 0 {
+            return Rect::default();
+        }
+        let area = centered_popup_area(self.terminal_area);
+        Block::bordered().inner(area)
     }
 
     pub(crate) fn close_popup(&mut self) {
@@ -647,6 +807,7 @@ impl ClockWidgets {
         }
         if let Some(index) = self.hit_test(column, row) {
             self.active_widget = Some(index);
+            self.hover = None;
             if let Some(widget) = self.widgets.get_mut(index) {
                 widget.scroll_by(delta);
             }
@@ -792,6 +953,40 @@ impl ClockWidget {
             .or_else(|| self.command.first().cloned())
             .unwrap_or_else(|| "widget".to_string())
     }
+
+    fn tooltip_at(&self, rel_col: u16, rel_row: u16, viewport_width: u16) -> Option<WidgetTooltip> {
+        let title = self.title();
+        let title_offset = usize::from(!title.is_empty());
+        let target_visual_row = usize::from(self.scroll).saturating_add(usize::from(rel_row));
+        if target_visual_row < title_offset {
+            return None;
+        }
+        let parsed = parse_ansi_output(&self.output, Style::default());
+        let width = usize::from(viewport_width.max(1));
+        let mut visual_row = title_offset;
+        for (line_idx, line) in parsed.lines.iter().enumerate() {
+            let line_width = line.width().max(1);
+            let wrapped_rows = line_width.div_ceil(width);
+            if target_visual_row < visual_row + wrapped_rows {
+                let wrap_idx = target_visual_row - visual_row;
+                let logical_col = wrap_idx
+                    .saturating_mul(width)
+                    .saturating_add(usize::from(rel_col));
+                let logical_col = u16::try_from(logical_col).unwrap_or(u16::MAX);
+                return parsed
+                    .tooltips
+                    .into_iter()
+                    .find(|region| {
+                        region.line == line_idx
+                            && logical_col >= region.start_col
+                            && logical_col < region.end_col
+                    })
+                    .map(|region| region.tooltip);
+            }
+            visual_row = visual_row.saturating_add(wrapped_rows);
+        }
+        None
+    }
 }
 
 impl WidgetPopup {
@@ -868,6 +1063,64 @@ fn normalize_optional_text(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+fn tooltip_area(
+    terminal_area: Rect,
+    anchor_col: u16,
+    anchor_row: u16,
+    title: Option<&str>,
+    lines: &[Line<'_>],
+) -> Rect {
+    if terminal_area.width < 4 || terminal_area.height < 3 {
+        return Rect::default();
+    }
+    let content_max_w = lines
+        .iter()
+        .map(|line| line.width())
+        .max()
+        .unwrap_or(0)
+        .max(title.map(|t| t.chars().count() + 2).unwrap_or(0));
+    let width = u16::try_from(content_max_w.saturating_add(4))
+        .unwrap_or(TOOLTIP_MAX_WIDTH)
+        .clamp(12, TOOLTIP_MAX_WIDTH)
+        .min(terminal_area.width);
+    let inner_w = width.saturating_sub(4).max(1) as usize;
+    let wrapped_lines = lines
+        .iter()
+        .fold(0usize, |acc, line| {
+            acc.saturating_add(line.width().max(1).div_ceil(inner_w))
+        })
+        .max(1);
+    let height = u16::try_from(wrapped_lines.saturating_add(2))
+        .unwrap_or(TOOLTIP_MAX_HEIGHT)
+        .min(TOOLTIP_MAX_HEIGHT)
+        .min(terminal_area.height);
+
+    // Prefer placing the tooltip directly above the hovered row so bottom-band
+    // indicators stay uncovered; flip below when too close to the top edge.
+    let top_space = anchor_row.saturating_sub(terminal_area.y);
+    let bottom_limit = terminal_area.y.saturating_add(terminal_area.height);
+    let y = if top_space >= height {
+        anchor_row.saturating_sub(height)
+    } else if anchor_row.saturating_add(1).saturating_add(height) <= bottom_limit {
+        anchor_row.saturating_add(1)
+    } else {
+        bottom_limit.saturating_sub(height)
+    };
+
+    let desired_x = anchor_col.saturating_sub(width / 3);
+    let max_x = terminal_area
+        .x
+        .saturating_add(terminal_area.width.saturating_sub(width));
+    let x = desired_x.clamp(terminal_area.x, max_x);
+
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
 }
 
 fn centered_popup_area(area: Rect) -> Rect {
@@ -979,6 +1232,7 @@ fn run_command(
     timeout: Duration,
     cancel: Arc<AtomicBool>,
     theme: String,
+    viewport: Rect,
 ) -> String {
     if command.is_empty() {
         return "[error] missing command".to_string();
@@ -988,8 +1242,15 @@ fn run_command(
     child_command
         .args(&command[1..])
         .env(WIDGET_THEME_ENV, theme)
+        .env(WIDGET_TOOLTIPS_ENV, "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if viewport.width > 0 {
+        child_command.env(WIDGET_WIDTH_ENV, viewport.width.to_string());
+    }
+    if viewport.height > 0 {
+        child_command.env(WIDGET_HEIGHT_ENV, viewport.height.to_string());
+    }
 
     #[cfg(unix)]
     {
@@ -1151,18 +1412,42 @@ fn widget_text(title: &str, output: &str, theme: ClockTheme) -> Text<'static> {
     Text::from(lines)
 }
 
+struct ParsedAnsi {
+    lines: Vec<Line<'static>>,
+    tooltips: Vec<TooltipRegion>,
+}
+
 fn ansi_lines(output: &str, base_style: Style) -> Vec<Line<'static>> {
+    parse_ansi_output(output, base_style).lines
+}
+
+fn parse_ansi_output(output: &str, base_style: Style) -> ParsedAnsi {
     let mut lines = Vec::new();
+    let mut tooltips = Vec::new();
     let mut spans = Vec::new();
     let mut text = String::new();
     let mut style = base_style;
+    let mut col: u16 = 0;
+    let mut active_tooltip: Option<(u16, WidgetTooltip)> = None;
     let mut chars = output.chars().peekable();
 
     while let Some(ch) = chars.next() {
         if ch == '\n' {
-            push_span(&mut spans, &mut text, style);
+            col = push_span(&mut spans, &mut text, style, col);
+            if let Some((start_col, tip)) = active_tooltip.as_mut() {
+                if col > *start_col {
+                    tooltips.push(TooltipRegion {
+                        line: lines.len(),
+                        start_col: *start_col,
+                        end_col: col,
+                        tooltip: tip.clone(),
+                    });
+                }
+                *start_col = 0;
+            }
             lines.push(Line::from(spans));
             spans = Vec::new();
+            col = 0;
         } else if ch == '\x1b' {
             match chars.peek() {
                 Some('[') => {
@@ -1178,12 +1463,13 @@ fn ansi_lines(output: &str, base_style: Style) -> Vec<Line<'static>> {
                     }
 
                     if final_byte == Some('m') {
-                        push_span(&mut spans, &mut text, style);
+                        col = push_span(&mut spans, &mut text, style, col);
                         style = apply_sgr_sequence(style, base_style, &sequence);
                     }
                 }
                 Some(']') => {
                     chars.next();
+                    let mut osc = String::new();
                     while let Some(next) = chars.next() {
                         if next == '\x07' {
                             break;
@@ -1192,6 +1478,23 @@ fn ansi_lines(output: &str, base_style: Style) -> Vec<Line<'static>> {
                         if next == '\x1b' && chars.peek() == Some(&'\\') {
                             chars.next();
                             break;
+                        }
+                        osc.push(next);
+                    }
+                    if let Some(payload) = osc.strip_prefix(TOOLTIP_OSC_PREFIX) {
+                        col = push_span(&mut spans, &mut text, style, col);
+                        if let Some((start_col, tip)) = active_tooltip.take() {
+                            if col > start_col {
+                                tooltips.push(TooltipRegion {
+                                    line: lines.len(),
+                                    start_col,
+                                    end_col: col,
+                                    tooltip: tip,
+                                });
+                            }
+                        }
+                        if let Some(parsed) = parse_tooltip_payload(payload) {
+                            active_tooltip = Some((col, parsed));
                         }
                     }
                 }
@@ -1206,14 +1509,75 @@ fn ansi_lines(output: &str, base_style: Style) -> Vec<Line<'static>> {
         }
     }
 
-    push_span(&mut spans, &mut text, style);
+    col = push_span(&mut spans, &mut text, style, col);
+    if let Some((start_col, tip)) = active_tooltip.take() {
+        if col > start_col {
+            tooltips.push(TooltipRegion {
+                line: lines.len(),
+                start_col,
+                end_col: col,
+                tooltip: tip,
+            });
+        }
+    }
     lines.push(Line::from(spans));
-    lines
+    ParsedAnsi { lines, tooltips }
 }
 
-fn push_span(spans: &mut Vec<Span<'static>>, text: &mut String, style: Style) {
+fn parse_tooltip_payload(payload: &str) -> Option<WidgetTooltip> {
+    let decoded = decode_tooltip_escapes(payload);
+    if decoded.trim().is_empty() {
+        return None;
+    }
+    if let Some((title, body)) = decoded.split_once('\t') {
+        let title = title.trim();
+        let body = body.trim_end();
+        if body.is_empty() && title.is_empty() {
+            return None;
+        }
+        Some(WidgetTooltip {
+            title: (!title.is_empty()).then(|| title.to_string()),
+            body: body.to_string(),
+        })
+    } else {
+        Some(WidgetTooltip {
+            title: None,
+            body: decoded.trim_end().to_string(),
+        })
+    }
+}
+
+fn decode_tooltip_escapes(payload: &str) -> String {
+    let mut out = String::with_capacity(payload.len());
+    let mut chars = payload.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('e') => out.push('\x1b'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn push_span(spans: &mut Vec<Span<'static>>, text: &mut String, style: Style, col: u16) -> u16 {
     if !text.is_empty() {
-        spans.push(Span::styled(std::mem::take(text), style));
+        let span = Span::styled(std::mem::take(text), style);
+        let width = u16::try_from(span.width()).unwrap_or(u16::MAX);
+        spans.push(span);
+        col.saturating_add(width)
+    } else {
+        col
     }
 }
 
@@ -1903,19 +2267,20 @@ mod tests {
     }
 
     #[test]
-    fn command_receives_current_widget_theme_env() {
+    fn command_receives_current_widget_theme_and_viewport_env() {
         let output = run_command(
             vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                "printf %s \"$TCLOCK_WIDGET_THEME\"".to_string(),
+                "printf '%s:%s:%s' \"$TCLOCK_WIDGET_THEME\" \"$TCLOCK_WIDGET_WIDTH\" \"$TCLOCK_WIDGET_HEIGHT\"".to_string(),
             ],
             DEFAULT_TIMEOUT,
             Arc::new(AtomicBool::new(false)),
             "nerv".to_string(),
+            Rect::new(0, 0, 112, 34),
         );
 
-        assert_eq!(output, "nerv");
+        assert_eq!(output, "nerv:112:34");
     }
 
     #[cfg(unix)]
@@ -1997,6 +2362,58 @@ mod tests {
 
         widgets.close_popup();
         assert!(!widgets.has_popup_open());
+    }
+
+    #[test]
+    fn popup_receives_inner_dimensions_and_can_refresh() {
+        let mut config = widget_config("monitor");
+        config.command = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf '%sx%s' \"$TCLOCK_WIDGET_WIDTH\" \"$TCLOCK_WIDGET_HEIGHT\"".to_string(),
+        ];
+        config.popup_actions = vec![popup_action_config('d', &[])];
+        let mut widgets = ClockWidgets::new(vec![config], default_themes());
+        let area = Rect::new(0, 0, 140, 50);
+        let mut buffer = Buffer::empty(area);
+        widgets.render(area, area, &mut buffer, default_clock_theme());
+
+        assert!(widgets.open_popup_action('d'));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while widgets
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.output == "Loading...")
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+            widgets.tick();
+        }
+
+        let expected = format!("{}x{}", POPUP_MAX_WIDTH - 2, POPUP_MAX_HEIGHT - 2);
+        assert_eq!(
+            widgets.popup.as_ref().map(|popup| popup.output.as_str()),
+            Some(expected.as_str())
+        );
+
+        widgets.popup.as_mut().unwrap().output = "stale".to_string();
+        widgets.refresh_popup();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while widgets
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.output == "stale")
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+            widgets.tick();
+        }
+        assert_eq!(
+            widgets.popup.as_ref().map(|popup| popup.output.as_str()),
+            Some(expected.as_str())
+        );
+
+        widgets.close_popup();
     }
 
     #[test]
@@ -2089,7 +2506,12 @@ mod tests {
     fn popup_area_is_centered_and_bounded() {
         assert_eq!(
             centered_popup_area(Rect::new(10, 5, 200, 60)),
-            Rect::new(55, 20, POPUP_MAX_WIDTH, POPUP_MAX_HEIGHT)
+            Rect::new(
+                10 + (200 - POPUP_MAX_WIDTH) / 2,
+                5 + (60 - POPUP_MAX_HEIGHT) / 2,
+                POPUP_MAX_WIDTH,
+                POPUP_MAX_HEIGHT
+            )
         );
         assert_eq!(
             centered_popup_area(Rect::new(0, 0, 80, 24)),
@@ -2233,6 +2655,82 @@ mod tests {
 
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].spans[0].content, "repo/name ok");
+    }
+
+    #[test]
+    fn osc_tooltips_parse_hit_test_and_render_above_bottom_widget() {
+        let output = concat!(
+            "\x1b]777;tclock-tip;CPU\\tLoad 1.0/32\\nTasks 2/400\x07",
+            "\x1b[32mcpu 1.0\x1b[0m",
+            "\x1b]777;tclock-tip;\x07",
+            "  ",
+            "\x1b]777;tclock-tip;Storage\\t/ 28%\\n/boot 75%\x07",
+            "disk 75%",
+            "\x1b]777;tclock-tip;\x07",
+        );
+        let parsed = parse_ansi_output(output, Style::default());
+        assert_eq!(parsed.tooltips.len(), 2);
+        assert_eq!(parsed.tooltips[0].start_col, 0);
+        assert_eq!(parsed.tooltips[0].end_col, 7);
+        assert_eq!(parsed.tooltips[0].tooltip.title.as_deref(), Some("CPU"));
+        assert_eq!(parsed.tooltips[0].tooltip.body, "Load 1.0/32\nTasks 2/400");
+        assert_eq!(parsed.tooltips[1].start_col, 9);
+        assert_eq!(parsed.tooltips[1].end_col, 17);
+
+        let mut cfg = bottom_widget_config("health");
+        cfg.title = Some(String::new());
+        let mut widgets = ClockWidgets::new(vec![cfg], default_themes());
+        widgets.widgets[0].output = output.to_string();
+        let area = Rect::new(0, 0, 80, 20);
+        let mut buf = Buffer::empty(area);
+        widgets.render(area, area, &mut buf, default_clock_theme());
+
+        let vp = widgets.viewports[0];
+        // Hover over "cpu 1.0"
+        widgets.on_mouse_move(vp.x + 2, vp.y);
+        assert_eq!(
+            widgets
+                .hover
+                .as_ref()
+                .and_then(|h| h.tooltip.title.as_deref()),
+            Some("CPU")
+        );
+
+        // Render tooltip and verify it appears above the bottom strip.
+        widgets.render_tooltip(area, &mut buf, default_clock_theme());
+        let above_text: String = (0..vp.y)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol())
+            .collect();
+        assert!(above_text.contains("CPU"));
+        assert!(above_text.contains("Load 1.0/32"));
+
+        // Hover over gap between chips clears tooltip.
+        widgets.on_mouse_move(vp.x + 7, vp.y);
+        assert!(widgets.hover.is_none());
+
+        // Hover over "disk 75%".
+        widgets.on_mouse_move(vp.x + 11, vp.y);
+        assert_eq!(
+            widgets
+                .hover
+                .as_ref()
+                .and_then(|h| h.tooltip.title.as_deref()),
+            Some("Storage")
+        );
+    }
+
+    #[test]
+    fn tooltip_area_flips_below_near_top_and_clamps_horizontally() {
+        let lines = vec![Line::from("detail line 1"), Line::from("detail line 2")];
+        let term = Rect::new(0, 0, 60, 20);
+
+        let top = tooltip_area(term, 58, 1, Some("Tip"), &lines);
+        assert_eq!(top.y, 2); // flipped below row 1
+        assert!(top.x + top.width <= term.width);
+
+        let bottom = tooltip_area(term, 30, 18, Some("Tip"), &lines);
+        assert_eq!(bottom.y + bottom.height, 18); // directly above row 18
     }
 
     #[test]

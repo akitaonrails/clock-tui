@@ -481,12 +481,13 @@ impl App {
         };
         match key {
             KeyCode::Esc => clock.close_widget_popup(),
-            KeyCode::Up => clock.scroll_widget_popup(-1),
-            KeyCode::Down => clock.scroll_widget_popup(1),
+            KeyCode::Up | KeyCode::Char('k') => clock.scroll_widget_popup(-1),
+            KeyCode::Down | KeyCode::Char('j') => clock.scroll_widget_popup(1),
             KeyCode::PageUp => clock.scroll_widget_popup(-10),
             KeyCode::PageDown => clock.scroll_widget_popup(10),
             KeyCode::Home => clock.scroll_active_widget_to_top(),
             KeyCode::End => clock.scroll_active_widget_to_bottom(),
+            KeyCode::Char('r') => clock.refresh_widget_popup(),
             _ => {}
         }
     }
@@ -494,6 +495,12 @@ impl App {
     pub fn on_mouse_scroll(&mut self, column: u16, row: u16, delta: i16) {
         if let Some(w) = self.clock.as_mut() {
             w.scroll_widget_at(column, row, delta);
+        }
+    }
+
+    pub fn on_mouse_move(&mut self, column: u16, row: u16) {
+        if let Some(w) = self.clock.as_mut() {
+            w.hover_widget_at(column, row);
         }
     }
 
